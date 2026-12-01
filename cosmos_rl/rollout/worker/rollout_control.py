@@ -2794,6 +2794,11 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
 
             if not self.state.weight_synced():
                 self._mainloop_branch_counts["weight_unsynced"] += 1
+                # Until the first weights land this loop does nothing but poll.
+                # Polling without a pause holds the GIL, which starves every
+                # other thread in the process, among them the command thread
+                # that receives those weights and may build the engine first.
+                self.shutdown_signal.wait(constant.COSMOS_ROLLOUT_CMD_WAIT_INTERVAL)
                 continue
 
             _, is_validation, _, _ = self.report_rollouts()

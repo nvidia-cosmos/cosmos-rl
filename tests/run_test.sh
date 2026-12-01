@@ -192,6 +192,7 @@ else
     echo "SKIP: P2R mixed grouping canary requires four CUDA devices"
     SKIPPED+=("tests/p2r_mixed_grouping_canary.py [requires four CUDA devices]")
 fi
+run python -m pytest -q tests/test_rollout_unsynced_wait.py
 run torchrun --standalone --nproc-per-node=2 tests/trainer_batching_canary.py --cpu
 run python tests/test_apex.py
 run python tests/test_cosmos_hf_precision.py
