@@ -42,7 +42,7 @@ from cosmos_rl.dispatcher.status import (
     PolicyStatusManager,
     RolloutStatusManager,
 )
-from cosmos_rl.policy.config import Config, SubProfilerConfig
+from cosmos_rl.policy.config import Config, SubProfilerConfig, outdated_steps_limit
 from cosmos_rl.dispatcher.protocol import SetProfileRequest
 from cosmos_rl.utils.parallelism_map import ParallelizedShardMapper
 from cosmos_rl.dispatcher.data.schema import RLPayload
@@ -640,7 +640,13 @@ maxmemory-policy noeviction
         reachable_weight_version = min(
             status.current_step, max(available_versions, default=status.current_step)
         )
-        ceiling = reachable_weight_version + policy.allowed_outdated_steps
+        outdated_limit = outdated_steps_limit(policy)
+        # None: unbounded staleness, so no version ceiling on the window.
+        ceiling = (
+            None
+            if outdated_limit is None
+            else reachable_weight_version + outdated_limit
+        )
         self._prune_refill_state(before_weight_version=starting_weight_version)
         replacements = getattr(self, "weight_version_to_replacement_prompt_issued", {})
         credits = getattr(self, "weight_version_to_replacement_prompt_num", {})
@@ -654,12 +660,12 @@ maxmemory-policy noeviction
         )
         # Walk the window only until it holds n slots: every version past the last
         # tracked one adds prompt_quota free slots, so the walk ends a few versions
-        # in even when allowed_outdated_steps leaves the window effectively unbounded.
+        # in even when allowed_outdated_steps leaves the window unbounded.
         normal: Dict[int, int] = {}
         refill: Dict[int, int] = {}
         slots = 0
         version = starting_weight_version
-        while version <= ceiling and slots < n:
+        while (ceiling is None or version <= ceiling) and slots < n:
             if version > last_tracked and prompt_quota <= 0:
                 break
             normal[version] = max(
@@ -677,8 +683,8 @@ maxmemory-policy noeviction
         # hard ceiling over the whole batch. Round up to one complete prompt:
         # a partial group must not strand a batch that needs its last completion.
         inflight_steps = policy.max_inflight_steps
-        if policy.outdated_rollout_fetch_batch_size == 0:
-            soft_steps = policy.allowed_outdated_steps + 1
+        if policy.outdated_rollout_fetch_batch_size == 0 and outdated_limit is not None:
+            soft_steps = outdated_limit + 1
             inflight_steps = (
                 soft_steps
                 if inflight_steps is None
@@ -704,7 +710,7 @@ maxmemory-policy noeviction
                 "[Controller] Prompt window limited fetch %d -> %d: "
                 "current_step=%d latest_reported_weight_version=%s "
                 "staged_weight_version=%s reachable_weight_version=%d "
-                "starting_version=%d ceiling=%d "
+                "starting_version=%d ceiling=%s "
                 "pending_admitted=%d dispatched_steps=%s outstanding=%d "
                 "normal_slots=%s refill_slots=%s",
                 n,
@@ -876,13 +882,17 @@ maxmemory-policy noeviction
         if status.training_finished():
             return [], True
         policy = self.config.train.train_policy
-        inflight = policy.max_inflight_steps or (policy.allowed_outdated_steps + 1)
-        remaining = max(
-            0,
-            inflight * self.config.train.train_batch_per_replica * len(status)
-            - status.samples_on_the_fly,
+        outdated_limit = outdated_steps_limit(policy)
+        inflight = policy.max_inflight_steps or (
+            None if outdated_limit is None else outdated_limit + 1
         )
-        n = min(n, math.ceil(remaining / self.config.rollout.n_generation))
+        if inflight is not None:
+            remaining = max(
+                0,
+                inflight * self.config.train.train_batch_per_replica * len(status)
+                - status.samples_on_the_fly,
+            )
+            n = min(n, math.ceil(remaining / self.config.rollout.n_generation))
         if n <= 0:
             return [], False
         pending = getattr(self, "_checkpoint_actor_pending", None)
@@ -1028,8 +1038,13 @@ maxmemory-policy noeviction
             soft_throttle_threshold = (
                 allowed_outdated_steps + 1
             ) * rollouts_per_global_batch + rank_surplus
+            # allowed_outdated_steps = -1 (unbounded) turns the soft throttle off.
+            staleness_bounded = (
+                outdated_steps_limit(self.config.train.train_policy) is not None
+            )
             soft_throttle_engaged = (
-                current_pending_rollouts >= soft_throttle_threshold
+                staleness_bounded
+                and current_pending_rollouts >= soft_throttle_threshold
                 and self.config.train.train_policy.variant != "dapo"
             )
             self._update_soft_throttle_state(
@@ -1055,6 +1070,7 @@ maxmemory-policy noeviction
             if (
                 self.config.train.train_policy.variant == "dapo"
                 and self.config.train.train_policy.max_retry_for_on_policy > 0
+                and staleness_bounded
             ):
                 # In DAPO, we also need to control the number of outdated weight versions when fetching new prompts.
                 # Estimating the number of outdated weight versions when the generation results of these fetched prompts start training based on the total pending rollouts
@@ -1091,11 +1107,12 @@ maxmemory-policy noeviction
             # Hard throttle: reject all remaining prompts when pending
             # rollouts hit a hard ceiling.  This prevents unbounded
             # accumulation when outdated_rollout_fetch_batch_size > 0.
-            # The validator guarantees max_inflight_steps >= allowed_outdated_steps + 1
-            # so that the non-DAPO soft throttle always fires first.  For DAPO
-            # the soft threshold is higher (scaled by max_retry_for_on_policy),
-            # so the hard throttle may fire before DAPO's soft throttle — set
-            # max_inflight_steps accordingly if using DAPO.
+            # It is the only bound when allowed_outdated_steps = -1.  An explicit
+            # max_inflight_steps below allowed_outdated_steps + 1 makes it fire
+            # before the non-DAPO soft throttle.  For DAPO the soft threshold is
+            # higher (scaled by max_retry_for_on_policy), so the hard throttle
+            # may fire before DAPO's soft throttle — set max_inflight_steps
+            # accordingly if using DAPO.
             max_inflight = self.config.train.train_policy.max_inflight_steps
             if max_inflight is not None:
                 hard_threshold = max_inflight * rollouts_per_global_batch + rank_surplus

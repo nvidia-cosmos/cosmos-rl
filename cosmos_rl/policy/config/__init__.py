@@ -370,6 +370,12 @@ class RemoteRewardConfig(BaseModel):
     )
 
 
+def outdated_steps_limit(train_policy: Any) -> Optional[int]:
+    """Return `allowed_outdated_steps`, or None when staleness is unbounded (-1)."""
+    allowed = train_policy.allowed_outdated_steps
+    return None if allowed < 0 else allowed
+
+
 class GrpoConfig(BaseModel):
     type: Literal["grpo"]
 
@@ -609,9 +615,13 @@ class GrpoConfig(BaseModel):
 
     allowed_outdated_steps: int = Field(
         default=4,
+        ge=-1,
         description="Allowed outdated-async steps for rollout engine. "
         "If the number of left uncompleted rollout samples is larger than the `(allowed_outdated_steps + 1) * n_policy_replicas * train_batch_per_replica`, "
-        "then rollout engine traffic will be throttled. ",
+        "then rollout engine traffic will be throttled. "
+        "-1 means unbounded: no prompt or rollout is rejected or filtered for "
+        "its weight version, the soft throttle is off, and only "
+        "`max_inflight_steps` bounds dispatch.",
     )
 
     on_policy: bool = Field(
@@ -636,11 +646,13 @@ class GrpoConfig(BaseModel):
             "of one global training batch.  When the number of pending samples "
             "reaches max_inflight_steps * n_policy_replicas * train_batch_per_replica, "
             "all new prompt requests are rejected until the policy catches up.  "
-            "Auto-clamped to >= allowed_outdated_steps + 1 so the standard soft "
-            "throttle fires first.  For DAPO, the soft throttle threshold is "
-            "higher (scaled by max_retry_for_on_policy), so set this value "
-            "above that threshold if you want soft-before-hard ordering.  "
-            "None disables the hard throttle."
+            "An explicit value is kept as set: below allowed_outdated_steps + 1 "
+            "the hard throttle engages before the soft throttle.  For DAPO, the "
+            "soft throttle threshold is higher (scaled by "
+            "max_retry_for_on_policy), so set this value above that threshold "
+            "if you want soft-before-hard ordering.  None disables the hard "
+            "throttle.  With allowed_outdated_steps = -1 this is the only "
+            "bound on dispatch."
         ),
     )
 
@@ -744,14 +756,11 @@ class GrpoConfig(BaseModel):
                 logger.warning(
                     "DAPO is enabled, so outdated_rollout_fetch_batch_size is set to 128 as a large value."
                 )
-        if self.max_inflight_steps is not None:
-            min_allowed = self.allowed_outdated_steps + 1
-            if self.max_inflight_steps < min_allowed:
-                logger.warning(
-                    f"max_inflight_steps ({self.max_inflight_steps}) is below "
-                    f"allowed_outdated_steps + 1 ({min_allowed}); raising to {min_allowed}."
-                )
-                self.max_inflight_steps = min_allowed
+        if self.max_inflight_steps is not None and self.max_inflight_steps < 1:
+            raise ValueError(
+                f"max_inflight_steps must be at least 1 when set; got "
+                f"{self.max_inflight_steps}, which admits no prompt."
+            )
         if self.uncentralized_training and self.variant != "grpo":
             raise ValueError(
                 "Uncentralized training is only suitable for GRPO, but the current variant is {}. Please make sure this is intended.".format(
@@ -1096,14 +1105,14 @@ class TrainingConfig(BaseModel):
         # Weight-sync coalescing is an off-policy-only optimization: it
         # intentionally lets rollouts run slightly stale, which on-policy (and
         # allowed_outdated_steps == 0) cannot tolerate.  Disable it rather than
-        # silently mis-sync.
+        # silently mis-sync.  -1 (unbounded) is off-policy too.
         if self.coalesce_weight_sync:
-            outdated_ok = getattr(self.train_policy, "allowed_outdated_steps", 0) > 0
+            outdated_ok = getattr(self.train_policy, "allowed_outdated_steps", 0) != 0
             on_policy = getattr(self.train_policy, "on_policy", False)
             if on_policy or not outdated_ok:
                 logger.warning(
                     "coalesce_weight_sync requires off-policy training with "
-                    "allowed_outdated_steps > 0 (on_policy=%s, "
+                    "allowed_outdated_steps != 0 (on_policy=%s, "
                     "allowed_outdated_steps=%s); disabling it.",
                     on_policy,
                     getattr(self.train_policy, "allowed_outdated_steps", 0),
@@ -2211,29 +2220,25 @@ class Config(BaseModel):
                 raise ValueError(
                     "Invalid config: GRPO with LoRA requires policy.parallelism.tp_size == 1."
                 )
-        if (
-            self.train.train_policy.type == "grpo"
-            and self.train.train_policy.allowed_outdated_steps + 1
-            < self.train.sync_weight_interval
-        ):
-            self.train.train_policy.allowed_outdated_steps = (
-                self.train.sync_weight_interval - 1
-            )
-            logger.warning(
-                f"allowed_outdated_steps is less than sync_weight_interval - 1, setting allowed_outdated_steps to {self.train.sync_weight_interval - 1}."
-            )
-            # Re-clamp max_inflight_steps against the (now-raised) allowed_outdated_steps
-            # so the hard throttle never fires before the soft throttle.
-            tp = self.train.train_policy
-            if tp.max_inflight_steps is not None:
-                min_allowed = tp.allowed_outdated_steps + 1
-                if tp.max_inflight_steps < min_allowed:
-                    logger.warning(
-                        f"max_inflight_steps ({tp.max_inflight_steps}) is below "
-                        f"allowed_outdated_steps + 1 ({min_allowed}) after "
-                        f"sync_weight_interval adjustment; raising to {min_allowed}."
-                    )
-                    tp.max_inflight_steps = min_allowed
+        if self.train.train_policy.type == "grpo":
+            limit = outdated_steps_limit(self.train.train_policy)
+            if limit is not None and limit + 1 < self.train.sync_weight_interval:
+                self.train.train_policy.allowed_outdated_steps = (
+                    self.train.sync_weight_interval - 1
+                )
+                logger.warning(
+                    f"allowed_outdated_steps is less than sync_weight_interval - 1, setting allowed_outdated_steps to {self.train.sync_weight_interval - 1}."
+                )
+            if (
+                limit is None
+                and self.train.train_policy.max_inflight_steps is None
+                and self.mode != "colocated"
+            ):
+                logger.warning(
+                    "allowed_outdated_steps = -1 (unbounded) and max_inflight_steps "
+                    "is unset: nothing bounds how many rollouts the controller "
+                    "dispatches ahead of training. Set max_inflight_steps."
+                )
 
         if self.train.train_policy.type == "grpo" and (
             self.train.train_policy.dispatch_on_trainer_ready

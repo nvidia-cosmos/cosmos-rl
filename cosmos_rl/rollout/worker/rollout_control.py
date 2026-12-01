@@ -34,7 +34,7 @@ from functools import partial
 from cosmos_rl.rollout import RolloutWorkerBase, State
 from cosmos_rl.utils.model_config import load_model_config
 from cosmos_rl.utils.parallelism import ParallelDims
-from cosmos_rl.policy.config import Config as CosmosConfig
+from cosmos_rl.policy.config import Config as CosmosConfig, outdated_steps_limit
 from cosmos_rl.utils.logging import logger
 from cosmos_rl.utils.constant import (
     COSMOS_REWARD_DISPATCHER_PAYLOAD_PER_TASK,
@@ -2795,9 +2795,13 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
 
                 batch_version = required_weight_version(self._prompt_queue.queue[0])
                 allowed = self.config.train.train_policy.allowed_outdated_steps
-                ceiling = self.current_weight_version + allowed
+                limit = outdated_steps_limit(self.config.train.train_policy)
+                # None: allowed_outdated_steps = -1, any weight version is valid.
+                ceiling = None if limit is None else self.current_weight_version + limit
                 is_valid_prompt_for_current_weight_version = (
-                    local_actor_weights(self.config) or batch_version <= ceiling
+                    local_actor_weights(self.config)
+                    or ceiling is None
+                    or batch_version <= ceiling
                 )
 
                 if not is_valid_prompt_for_current_weight_version:
@@ -3374,11 +3378,11 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
         # Check if the prompt is valid for the current weight version
         if not is_validation and not self._prompt_queue.empty():
             batch_version = required_weight_version(self._prompt_queue.queue[0])
+            limit = outdated_steps_limit(self.config.train.train_policy)
             is_valid_prompt_for_current_weight_version = (
                 local_actor_weights(self.config)
-                or batch_version
-                <= self.current_weight_version
-                + self.config.train.train_policy.allowed_outdated_steps
+                or limit is None
+                or batch_version <= self.current_weight_version + limit
             )
             if not is_valid_prompt_for_current_weight_version:
                 return 0, False

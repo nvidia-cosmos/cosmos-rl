@@ -133,7 +133,9 @@ charging samples. Capacity is the unused normal quota plus replacement credits
 from the native admission-derived starting version through
 `reachable_weight_version + allowed_outdated_steps`. Reachable weights include
 versions already reported by rollouts or staged for transfer, bounded by the
-controller step. This prevents a sync interval or coalesced sync from issuing
+controller step. With `allowed_outdated_steps = -1` (unbounded
+staleness) the window has no version ceiling, and only `max_inflight_steps`
+bounds the fetch. This prevents a sync interval or coalesced sync from issuing
 work that needs a version unavailable until another training update. Before
 the initial sync, the startup protocol delivers the restored controller version.
 With zero allowed staleness, a request

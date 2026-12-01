@@ -27,7 +27,7 @@ from typing import Dict, List, Iterator, Any, Optional, Callable
 from cosmos_rl.utils.constant import COSMOS_HEARTBEAT_TIMEOUT
 from cosmos_rl.utils.logging import logger
 from cosmos_rl.utils.util import RollingDict
-from cosmos_rl.policy.config import Config
+from cosmos_rl.policy.config import Config, outdated_steps_limit
 from cosmos_rl.dispatcher.rollout_only import RolloutOnlyState
 from cosmos_rl.execution.models import checkpoint_actor
 from cosmos_rl.dispatcher.replica import Replica, Atom, Rollout
@@ -2124,6 +2124,8 @@ class PolicyStatusManager:
         if checkpoint_actor(self.config):
             return rollouts
         allowed_outdated_steps = self.config.train.train_policy.allowed_outdated_steps
+        # None: allowed_outdated_steps = -1, nothing is filtered for staleness.
+        staleness_limit = outdated_steps_limit(self.config.train.train_policy)
         filtered_rollouts = []
         accepted_staleness: List[int] = []
         discarded_staleness: List[int] = []
@@ -2166,7 +2168,7 @@ class PolicyStatusManager:
                     + rank_pending[target] // self.config.train.train_batch_per_replica
                 )
             staleness = estimated_step - rollout.weight_version
-            if staleness <= allowed_outdated_steps:
+            if staleness_limit is None or staleness <= staleness_limit:
                 filtered_rollouts.append(rollout)
                 accepted_staleness.append(staleness)
                 if rank_pending is not None:
@@ -2736,7 +2738,7 @@ class PolicyStatusManager:
                 tp = self.config.train.train_policy
                 coalesce_enabled = (
                     self.config.train.coalesce_weight_sync
-                    and getattr(tp, "allowed_outdated_steps", 0) > 0
+                    and getattr(tp, "allowed_outdated_steps", 0) != 0
                     and not getattr(tp, "on_policy", False)
                 )
                 forced = self._weight_sync_forced(step, self.total_steps)
@@ -2872,8 +2874,11 @@ class PolicyStatusManager:
         sealing a batch; do not predict future steps or change allowed lag.
         Called only when a complete batch could otherwise be dispatched.
         """
-        allowed = getattr(
-            self.config.train.train_policy, "allowed_outdated_steps", None
+        policy = self.config.train.train_policy
+        allowed = (
+            outdated_steps_limit(policy)
+            if hasattr(policy, "allowed_outdated_steps")
+            else None
         )
         if self.config.mode == "colocated" or allowed is None:
             return
