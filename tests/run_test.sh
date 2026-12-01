@@ -183,6 +183,15 @@ run python -m pytest -q tests/test_initial_weight_sync_check.py
 run python -m pytest -q tests/test_p2r_weight_version.py
 run python -m pytest -q tests/test_inflight_ceiling.py
 run python -m pytest -q tests/test_r2r_group_tensors.py
+run python -m pytest -q tests/test_p2r_auto_grouping.py
+run python -m pytest -q tests/test_p2r_round_schedule.py
+if python -c 'import torch; raise SystemExit(0 if torch.cuda.is_available() and torch.cuda.device_count() >= 4 else 1)'; then
+    run python tests/p2r_mixed_grouping_canary.py --case auto
+    run python tests/p2r_mixed_grouping_canary.py --case uneven
+else
+    echo "SKIP: P2R mixed grouping canary requires four CUDA devices"
+    SKIPPED+=("tests/p2r_mixed_grouping_canary.py [requires four CUDA devices]")
+fi
 run torchrun --standalone --nproc-per-node=2 tests/trainer_batching_canary.py --cpu
 run python tests/test_apex.py
 run python tests/test_cosmos_hf_precision.py

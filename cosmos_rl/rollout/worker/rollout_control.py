@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections
 import os
 import time
 import threading
@@ -122,6 +123,23 @@ _TEARDOWN_DRAIN_TIMEOUT_S = float(os.getenv("COSMOS_TEARDOWN_DRAIN_TIMEOUT_S", "
 
 
 _LEGACY_PREFETCH_HOOK_WARNED = False
+
+
+def _p2r_recv_temporary_reason(
+    view: torch.Tensor, transfer_dtype: torch.dtype, device: torch.device
+) -> Optional[str]:
+    """Why a P2R receive into ``view`` needs a temporary, or None if it lands in place.
+
+    NCCL receives into contiguous memory on this device in ``transfer_dtype``.
+    Any other view receives into a temporary that is copied into it later.
+    """
+    if view.device != device:
+        return "on another device"
+    if not view.is_contiguous():
+        return "into non-contiguous views"
+    if view.dtype != transfer_dtype:
+        return f"into {view.dtype} (transfer_dtype is {transfer_dtype})"
+    return None
 
 
 def _begin_shutdown_heartbeat_grace(worker):
@@ -926,6 +944,54 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                 f"[Rollout] Obtained {len(self.trainable_params)} trainable params after weight unsplit."
             )
 
+    def _p2r_recv_groups_per_round(self) -> int:
+        """P2R receive groups per NCCL round, resolving the auto setting once.
+
+        With ``train.p2r_sync_groups_per_round = -1`` this rank groups
+        ``constant.P2R_AUTO_GROUPS_PER_ROUND`` receives per round when every
+        receive lands in place, and one otherwise. A receive that needs a
+        temporary (see ``_p2r_recv_temporary_reason``) holds it until its round
+        flushes, so a grouped round would hold one per receive. The decision
+        uses the views this rank actually receives into. Only this rank's
+        receives change shape; the policy keeps its own setting.
+        """
+        configured = constant.get_p2r_nccl_group_size(self.config)
+        if configured != constant.P2R_SYNC_GROUPS_AUTO:
+            return configured
+        resolved = getattr(self, "_p2r_auto_groups_per_round", None)
+        if resolved is None:
+            transfer_dtype = str2torch_dtype(self.config.train.transfer_dtype)
+            reasons = collections.Counter()
+            for insts_group in self.policy_to_rollout_recv_insts:
+                for param_insts in insts_group.param_instructions:
+                    target = self.weight_inplace_view_map[param_insts.param_name]
+                    if isinstance(target, torch.distributed.tensor.DTensor):
+                        target = target.to_local()
+                    for inst in param_insts.instructions:
+                        reason = _p2r_recv_temporary_reason(
+                            target.cosmos_slice(inst.slice_strategy),
+                            transfer_dtype,
+                            self.device,
+                        )
+                        if reason is not None:
+                            reasons[reason] += 1
+            if reasons:
+                resolved = 0
+                logger.info(
+                    "[Rollout] P2R receives one group per round: %s, so grouped "
+                    "receives would each hold a temporary until the round "
+                    "completes.",
+                    ", ".join(
+                        f"{count} receives {reason}"
+                        for reason, count in sorted(reasons.items())
+                    ),
+                )
+            else:
+                resolved = constant.P2R_AUTO_GROUPS_PER_ROUND
+                logger.info("[Rollout] P2R receives %d groups per round.", resolved)
+            self._p2r_auto_groups_per_round = resolved
+        return resolved
+
     def recv_weight_shard(
         self,
         global_rank_of_rollout: int,
@@ -974,9 +1040,10 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
             # In case cpu part keeps inserting too many temp tensors without sync.
             # We synchronize and clear the queue to prevent memory issues.
             if (
-                not underlying_tensor_view.is_contiguous()
-                or underlying_tensor_view.dtype != target_dtype
-                or underlying_tensor_view.device != self.device
+                _p2r_recv_temporary_reason(
+                    underlying_tensor_view, target_dtype, self.device
+                )
+                is not None
             ):
                 if (
                     self.temp_recv_tensor_queue.qsize()
@@ -1669,7 +1736,7 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
             transferred_params_cnt = 0
             skipped_groups_cnt = 0
             transferred_groups_cnt = 0
-            p2r_group_size = constant.get_p2r_nccl_group_size(self.config)
+            p2r_group_size = self._p2r_recv_groups_per_round()
 
             for sync_round in iter_p2r_sync_rounds(
                 self.policy_to_rollout_recv_insts,

@@ -988,10 +988,16 @@ class TrainingConfig(BaseModel):
     )
     p2r_sync_groups_per_round: int = Field(
         default=0,
-        ge=0,
+        ge=-1,
         description=(
             "Number of globally ordered parameter groups per P2R NCCL round. "
-            "Zero disables NCCL grouping."
+            "Zero disables NCCL grouping. -1 (auto) groups the rollout's "
+            "receives 64 per round when every receive lands in place, that is "
+            "when each received shard is contiguous, on the rollout device and "
+            "already in transfer_dtype, and otherwise receives one group per "
+            "round: a receive that needs a temporary holds it until its round "
+            "completes. With -1 the policy sends one group per round, and the "
+            "TensorRT-LLM rollout also receives one group per round."
         ),
     )
     initial_weight_sync_check: bool = Field(
