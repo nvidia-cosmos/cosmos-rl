@@ -142,6 +142,29 @@ def _p2r_recv_temporary_reason(
     return None
 
 
+def _arm_failure_exit_watchdog(timeout_s: float, replica_name: str) -> threading.Timer:
+    """Force ``os._exit(1)`` if the failed process is still alive after ``timeout_s``.
+
+    The timer is never cancelled: it bounds the rest of the process lifetime,
+    including distributed teardown after ``handle_shutdown``. As a daemon it does
+    not delay a normal exit.
+    """
+
+    def expire():
+        logger.error(
+            "[Rollout] %s did not exit within %.1fs after a work failure; "
+            "forcing process exit",
+            replica_name,
+            timeout_s,
+        )
+        os._exit(1)
+
+    timer = threading.Timer(timeout_s, expire)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 def _begin_shutdown_heartbeat_grace(worker):
     """Arm once before any owned teardown; later cleanup must not renew it."""
     deadline = getattr(worker, "_heartbeat_shutdown_deadline", None)
@@ -3908,6 +3931,17 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
         try:
             self._work_impl()
         except BaseException:
+            # The caller prints the failure only after teardown returns. Log it
+            # first so a teardown that blocks cannot hide the root cause.
+            logger.exception(
+                "[Rollout] %s work() failed; running teardown before re-raising",
+                self.replica_name,
+            )
+            exit_timeout_s = getattr(
+                getattr(self.config, "rollout", None), "failure_exit_timeout_s", None
+            )
+            if exit_timeout_s is not None:
+                _arm_failure_exit_watchdog(exit_timeout_s, self.replica_name)
             try:
                 self.handle_shutdown()
             except BaseException:

@@ -1738,6 +1738,19 @@ class RolloutConfig(BaseModel):
         ),
     )
 
+    failure_exit_timeout_s: Optional[float] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Opt-in exit deadline for a disaggregated rollout process whose work "
+            "loop failed. When set, a daemon timer armed before teardown calls "
+            "os._exit(1) if the process has not exited this many seconds after "
+            "the failure, so a teardown step that blocks (engine shutdown, "
+            "packer close, distributed teardown) cannot keep a failed replica "
+            "alive. None (default) never forces an exit."
+        ),
+    )
+
     @model_validator(mode="after")
     def check_params_value(self):
         if isinstance(self.parallelism, dict):
