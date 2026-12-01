@@ -2,9 +2,47 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owned model-export tasks: completion and failures belong to the trainer."""
 
+import functools
 import threading
 import os
+import stat
 import uuid
+
+from safetensors.torch import save_file
+
+
+def save_safetensors_file(tensors, filename, metadata=None):
+    """Write a safetensors file with ordinary file permissions.
+
+    safetensors >= 0.8 writes a private temporary file and renames it over the
+    destination, so the file ends up mode 0600 regardless of the umask, and a
+    replaced file loses its previous mode. Other members of the output
+    directory's group then cannot read the export. Keep an existing file's
+    mode; give a new file the mode an ordinary create would.
+    """
+    try:
+        mode = stat.S_IMODE(os.stat(filename).st_mode)
+    except FileNotFoundError:
+        mode = _new_file_mode(os.path.dirname(os.path.abspath(filename)))
+    save_file(tensors, filename, metadata=metadata)
+    os.chmod(filename, mode)
+
+
+@functools.lru_cache(maxsize=64)
+def _new_file_mode(directory):
+    """Mode of a file freshly created in ``directory`` (umask and default ACL applied).
+
+    Probing a file avoids os.umask(), which is process-wide and not safe to
+    toggle from the background export thread. One probe per directory serves
+    every shard of an export.
+    """
+    probe = os.path.join(directory, f".{uuid.uuid4().hex}.mode")
+    fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        return stat.S_IMODE(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+        os.unlink(probe)
 
 
 def staged_export_path(destination, token=None):

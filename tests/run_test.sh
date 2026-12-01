@@ -160,6 +160,7 @@ run python -m pytest -q tests/test_prepared_training_prefetch.py
 run python -m pytest -q tests/test_prefetch_completion_deadline.py
 run python -m pytest -q tests/test_training_payload_lifetime.py
 run python -m pytest -q tests/test_model_export_lifecycle.py
+run python -m pytest -q tests/test_export_file_permissions.py
 run python -m pytest -q tests/test_dispatch_collection_count.py
 run python -m pytest -q tests/test_trainer_payload_prefetch.py
 run python -m pytest -q tests/test_training_receive_lifecycle.py

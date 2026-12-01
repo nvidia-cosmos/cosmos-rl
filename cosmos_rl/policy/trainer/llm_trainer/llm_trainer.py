@@ -25,7 +25,6 @@ import uuid
 from typing import Optional, Dict
 from transformers import AutoConfig, GenerationConfig
 
-from safetensors.torch import save_file
 from huggingface_hub import create_repo, upload_folder, whoami
 from huggingface_hub.utils import disable_progress_bars, enable_progress_bars
 from cosmos_rl.utils.s3_utils import upload_folder_to_s3
@@ -34,6 +33,7 @@ from cosmos_rl.utils.model_export import (
     finish_model_export,
     staged_export_path,
     publish_export_directory,
+    save_safetensors_file as save_file,
 )
 
 from cosmos_rl.utils.logging import logger
