@@ -1745,6 +1745,17 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
             # Buffered P2R writes are not live-model readiness. The WST first
             # proves device completion and then publishes its R2R readiness.
             if not getattr(self, "_buffer_writing", False):
+                # Version the live weights before they admit generation. The
+                # controller stamps every P2R, the bootstrap one with the
+                # resumed step. A P2R sent on a rollout registration after the
+                # cohort completed has no R2R, so the R2R cannot be the only
+                # source of the version.
+                if command.weight_step is not None:
+                    assert command.weight_step >= self.current_weight_version, (
+                        f"P2R weight_step {command.weight_step} precedes "
+                        f"current_weight_version {self.current_weight_version}"
+                    )
+                    self.current_weight_version = command.weight_step
                 self.state.set_weight_synced()
         if not command.trainable_only:
             self.non_trainable_params_received = True
