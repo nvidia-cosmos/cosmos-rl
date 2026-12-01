@@ -99,6 +99,7 @@ from cosmos_rl.rollout.worker.weight_sync import (
     AsyncR2RSyncMode,
     get_async_r2r_sync_mode,
     get_broadcast_all_params,
+    get_r2r_sync_group_tensors,
     ensure_wst,
     sync_buffer_to_live,
     process_wst_deferred_actions,
@@ -1794,6 +1795,54 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
         with self._paused_async_live_weights():
             self._execute_rollout_broadcast(broadcast_command)
 
+    def r2r_transfer_tensors(
+        self, trainable_only: bool
+    ) -> List[Tuple[str, torch.Tensor]]:
+        """Name and served tensor of each parameter a trainable-aware R2R carries.
+
+        This is the selection of the ``broadcast_all_params=false`` path, in
+        broadcast order: every entry of ``model_param_map``, or only the
+        trainable ones when the command is ``trainable_only``. Every replica in
+        the collective must make the same selection, so it depends only on the
+        command and on state the controller gives every replica alike.
+        """
+        self.prepare_trainable_params()
+        return [
+            (name, tensor)
+            for name, tensor in self.rollout.model_param_map(self.weight_mapper).items()
+            if not trainable_only or name in self.trainable_params
+        ]
+
+    def broadcast_r2r_tensors(
+        self,
+        broadcast_command: RolloutToRolloutBroadcastCommand,
+        named_tensors: List[Tuple[str, torch.Tensor]],
+        src_rank: int,
+    ) -> Tuple[int, int]:
+        """Broadcast the trainable-aware R2R selection on the inference stream.
+
+        ``named_tensors`` is ``r2r_transfer_tensors``' selection, in broadcast
+        order. ``rollout.r2r_sync_group_tensors`` puts the per-tensor broadcasts
+        in one NCCL group. Copies back into non-contiguous parameters run after
+        the group closes, once the receives hold their data.
+
+        The command and the names are unused here. They are passed so that an
+        override which applies the weights differently, for example by
+        receiving into staging buffers while inference continues, can see the
+        round it serves and key its buffers by parameter.
+
+        Returns:
+            The number of tensors and the number of bytes broadcast.
+        """
+        return do_nccl_broadcast_tensors(
+            self,
+            [tensor for _, tensor in named_tensors],
+            src_rank,
+            self.global_commnicator_idex,
+            self.inference_stream,
+            group_unpacked=get_r2r_sync_group_tensors(self),
+        )
+
     def _execute_rollout_broadcast(self, broadcast_command):
         src_replica_name = broadcast_command.src_replica_name
         dst_replica_names = broadcast_command.dst_replica_names
@@ -1852,8 +1901,6 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     raise RuntimeError(
                         "Trainable-only R2R requires previously received full weights"
                     )
-                self.prepare_trainable_params()
-                skipped_params_cnt = 0
                 logger.info(
                     "[Rollout] Starting broadcasting of parameters to all replicas."
                 )
@@ -1871,26 +1918,11 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     "[Rollout] The vaild dst replicas num should match the replicas num that this worker holds."
                 )
 
-                transfer_tensors = []
-                for name, parameter in self.rollout.model_param_map(
-                    self.weight_mapper
-                ).items():
-                    if name not in self.trainable_params and trainable_only:
-                        logger.debug(
-                            f"[Rollout] Skip {name} in R2R due to non trainable."
-                        )
-                        skipped_params_cnt += 1
-                        continue
-                    transfer_tensors.append(parameter)
-
                 src_rank = self.replica_name_to_rank[src_replica_name]
-                transferred_params_cnt, _ = do_nccl_broadcast_tensors(
-                    self,
-                    transfer_tensors,
+                transferred_params_cnt, _ = self.broadcast_r2r_tensors(
+                    broadcast_command,
+                    self.r2r_transfer_tensors(trainable_only),
                     src_rank,
-                    self.global_commnicator_idex,
-                    self.inference_stream,
-                    group_unpacked=False,
                 )
 
                 if not self.state.weight_synced():
@@ -1900,7 +1932,7 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     self.state.set_weight_synced()
 
                 logger.info(
-                    f"[Rollout] Finished broadcasting of parameters to all replicas. While {skipped_params_cnt} unsplitted non-trainable params skipped and {transferred_params_cnt} unsplitted params transferred."
+                    f"[Rollout] Finished broadcasting of parameters to all replicas. {transferred_params_cnt} unsplitted params transferred (trainable_only={trainable_only})."
                 )
                 if not trainable_only:
                     self.non_trainable_params_received = True

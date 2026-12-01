@@ -182,6 +182,7 @@ fi
 run python -m pytest -q tests/test_initial_weight_sync_check.py
 run python -m pytest -q tests/test_p2r_weight_version.py
 run python -m pytest -q tests/test_inflight_ceiling.py
+run python -m pytest -q tests/test_r2r_group_tensors.py
 run torchrun --standalone --nproc-per-node=2 tests/trainer_batching_canary.py --cpu
 run python tests/test_apex.py
 run python tests/test_cosmos_hf_precision.py

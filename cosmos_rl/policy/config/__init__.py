@@ -1675,6 +1675,15 @@ class RolloutConfig(BaseModel):
         gt=0,
         description="Maximum packed R2R transfer size in bytes.",
     )
+    r2r_sync_group_tensors: bool = Field(
+        default=False,
+        description=(
+            "Issue the synchronous trainable-aware rollout-to-rollout broadcast "
+            "(broadcast_all_params=false) as one grouped NCCL call instead of one "
+            "call per tensor. The tensors and the trainable-only selection stay "
+            "the same. No effect when r2r_sync_pack_tensors packs the transfer."
+        ),
+    )
 
     prefetch_rollout: bool = Field(
         default=False,

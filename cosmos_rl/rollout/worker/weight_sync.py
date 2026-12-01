@@ -47,6 +47,9 @@ The ``[rollout].broadcast_all_params`` toggle (default ``false``) controls
 whether R2R broadcasts all model parameters or only trainable ones.  Set
 to ``true`` for models with non-trainable params that must be synced
 (e.g. frozen vision encoders).
+The synchronous trainable-aware path (``broadcast_all_params=false``) issues
+one NCCL collective per tensor unless ``[rollout].r2r_sync_group_tensors``
+groups them into one.
 """
 
 from __future__ import annotations
@@ -183,6 +186,11 @@ def get_async_r2r_sync_mode(worker) -> AsyncR2RSyncMode:
 def get_broadcast_all_params(worker) -> bool:
     """Read ``broadcast_all_params`` from ``[rollout]`` in worker config."""
     return worker.config.rollout.broadcast_all_params
+
+
+def get_r2r_sync_group_tensors(worker) -> bool:
+    """Read ``r2r_sync_group_tensors`` from ``[rollout]`` in worker config."""
+    return getattr(worker.config.rollout, "r2r_sync_group_tensors", False)
 
 
 # ---------------------------------------------------------------------------
@@ -1312,9 +1320,9 @@ def do_nccl_broadcast_tensors(
 ) -> tuple[int, int]:
     """Broadcast an ordered tensor selection, optionally packed by bytes.
 
-    ``group_unpacked`` preserves the caller's legacy behavior when packing is
-    disabled: the full-state R2R path uses one NCCL group, while the default
-    trainable-aware path issues its broadcasts individually.
+    ``group_unpacked`` selects the shape when packing is disabled: one NCCL
+    group, or one collective per tensor. The full-state R2R path always groups.
+    The trainable-aware path groups only with ``rollout.r2r_sync_group_tensors``.
     """
     _require_r2r_communicator(comm_idx)
 
