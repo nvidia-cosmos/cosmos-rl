@@ -985,6 +985,17 @@ class TrainingConfig(BaseModel):
             "Zero disables NCCL grouping."
         ),
     )
+    initial_weight_sync_check: bool = Field(
+        default=True,
+        description=(
+            "On the first policy-to-rollout weight transfer of a fresh run, "
+            "verify that the weights the rollout loaded itself equal the "
+            "received policy weights. Set False when the policy and rollout "
+            "models start from independently initialized or differently "
+            "loaded weights, where the check fails by design. Resumed runs "
+            "never run the check."
+        ),
+    )
     coalesce_weight_sync: bool = Field(
         default=False,
         description="If True, the controller coalesces (drops) redundant P2R+R2R "

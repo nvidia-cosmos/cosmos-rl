@@ -18,6 +18,9 @@ def test_rollout_registration_carries_resume_step():
         def __iter__(self):
             return iter([policy])
 
+        def take_weight_sync_check(self):
+            return False
+
     replica = SimpleNamespace(name="rollout", weights_loaded_in_view_of_command=False)
     manager = SimpleNamespace(
         rollout_atoms_in_replica=8,

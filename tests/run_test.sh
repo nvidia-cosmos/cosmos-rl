@@ -179,6 +179,7 @@ else
     echo "SKIP: receive outcome canary requires two CUDA devices"
     SKIPPED+=("tests/receive_outcome_canary.py [requires two CUDA devices]")
 fi
+run python -m pytest -q tests/test_initial_weight_sync_check.py
 run torchrun --standalone --nproc-per-node=2 tests/trainer_batching_canary.py --cpu
 run python tests/test_apex.py
 run python tests/test_cosmos_hf_precision.py

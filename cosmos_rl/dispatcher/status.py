@@ -340,6 +340,9 @@ class PolicyStatusManager:
     def __init__(self):
         self._lifecycle_lock = threading.RLock()
         self.policy_replicas = {}
+        # One-shot weight check on the first P2R; ``setup`` takes the data
+        # fetcher's decision (config and resume).
+        self.weight_sync_check_pending = True
         # number of steps that needed to interate over all the samples across all the epochs.
         self.total_steps = 0
         # current step of the policy training, this step could won't reach to total_steps because of dynmaic sampling.
@@ -463,6 +466,9 @@ class PolicyStatusManager:
         )
         self.hook_fns = hook_fns if hook_fns is not None else {}
         self.data_fetcher = data_fetcher
+        self.weight_sync_check_pending = getattr(
+            data_fetcher, "weight_sync_check_pending", True
+        )
 
         self.recompute_total_steps()
         # For resume case to activate dataloader and validation if needed
@@ -1326,6 +1332,7 @@ class PolicyStatusManager:
             weight_step=self.current_step,
             total_steps=None,
             redis_handler=self.redis_handler,
+            do_weight_sync_check=self.take_weight_sync_check(),
         )
         command.RolloutToRolloutBroadcastCommand.trigger(
             src_replica=any_valid_rollout_replica,
@@ -1622,6 +1629,15 @@ class PolicyStatusManager:
                 self.finish_draining_phase(rollout_status_manager)
             else:
                 self.try_trigger_data_fetch_and_training()
+
+    def take_weight_sync_check(self) -> bool:
+        """Whether the next P2R runs the one-shot initial weight check.
+
+        True once per controller, for a fresh run with
+        ``train.initial_weight_sync_check`` set; later P2R transfers skip it.
+        """
+        pending, self.weight_sync_check_pending = self.weight_sync_check_pending, False
+        return pending
 
     def total_pending_rollouts(self) -> int:
         """
@@ -2787,6 +2803,7 @@ class PolicyStatusManager:
             weight_step=current_step,
             total_steps=total_steps,
             redis_handler=self.redis_handler,
+            do_weight_sync_check=self.take_weight_sync_check(),
         )
 
         command.RolloutToRolloutBroadcastCommand.trigger(
@@ -3924,6 +3941,7 @@ class RolloutStatusManager:
                 weight_step=policy_status_manager.current_step,
                 total_steps=policy_status_manager.total_steps,
                 redis_handler=self.redis_handler,
+                do_weight_sync_check=policy_status_manager.take_weight_sync_check(),
             )
             logger.info(
                 f"[Controller] Trigger PolicyToRolloutUnicastCommand to {target_replica.name} via Rollout registration"

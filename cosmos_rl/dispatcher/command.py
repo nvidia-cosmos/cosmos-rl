@@ -296,8 +296,6 @@ class PolicyToRolloutUnicastCommand(Command):
         - weight initialization of first rollout replica.
     """
 
-    _do_weight_sync_check_flag: bool = True
-
     def __init__(
         self,
         src_replica_name: str,
@@ -348,13 +346,14 @@ class PolicyToRolloutUnicastCommand(Command):
         weight_step: Optional[int],
         total_steps: Optional[int],
         redis_handler: RedisStreamHandler,
+        do_weight_sync_check: bool = False,
     ):
         cmd = cls(
             src_replica.name,
             dst_replica.name,
             src_replica_size,
             dst_replica_size,
-            cls._do_weight_sync_check_flag,
+            do_weight_sync_check,
             dst_replica.weights_loaded_in_view_of_command,
             weight_step,
             total_steps,
@@ -362,9 +361,6 @@ class PolicyToRolloutUnicastCommand(Command):
         redis_handler.publish_command(cmd.pack(), src_replica.name)
         redis_handler.publish_command(cmd.pack(), dst_replica.name)
         dst_replica.weights_loaded_in_view_of_command = True
-
-        if cls._do_weight_sync_check_flag:
-            cls._do_weight_sync_check_flag = False
 
     @classmethod
     def from_dict(cls, dict_v: Dict):
