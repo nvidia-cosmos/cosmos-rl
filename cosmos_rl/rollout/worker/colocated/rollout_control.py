@@ -79,6 +79,7 @@ class ColocatedRolloutControlWorker(DisaggregatedRolloutControlWorker):
         if command.weight_step is not None:
             assert command.weight_step >= self.current_weight_version
             self.current_weight_version = command.weight_step
+            self.rollout.on_weights_applied(command.weight_step)
         logger.info(
             f"[Rollout] Reset model from Policy replica {command.src_replica_name} to Rollout replica {self.replica_name}."
         )
@@ -102,6 +103,7 @@ class ColocatedRolloutControlWorker(DisaggregatedRolloutControlWorker):
                 f"current_step: {current_step} must be greater than or equal to self.current_weight_version: {self.current_weight_version}"
             )
             self.current_weight_version = current_step
+            self.rollout.on_weights_applied(current_step)
 
         if current_step is not None and current_step >= 0:
             is_initial_validation = (

@@ -49,6 +49,42 @@ from cosmos_rl.dispatcher.data.data_fetcher import ControllerDataFetcher
 from transformers import AutoTokenizer
 import numpy as np
 from cosmos_rl.utils.util import aggregate_report_data
+from cosmos_rl.utils.application_callbacks import CallbackContext, CallbackRegistry
+
+
+#: Controller telemetry hooks. They receive only detached integers and must not
+#: block or fail controller decisions, so they run on a best-effort worker.
+CONTROLLER_TELEMETRY_HOOKS = (
+    "trainer_rollout_wait",
+    "outdated_rollouts_filtered",
+    "rollout_dispatch_inflight",
+)
+
+
+def controller_application_callbacks(hook_fns=None) -> CallbackRegistry:
+    """Bind the controller's application hooks and check their policies."""
+    callbacks = CallbackRegistry(hook_fns, CallbackContext(role="controller"))
+    for name in CONTROLLER_TELEMETRY_HOOKS:
+        registration = callbacks.validate(name, borrowed=False)
+        if registration is not None and registration.policy != "best_effort":
+            raise ValueError(
+                f"Callback {name} is telemetry; register it with policy='best_effort'"
+            )
+    return callbacks
+
+
+def emit_controller_telemetry(callbacks: CallbackRegistry, name: str, **values):
+    """Hand ``values`` to a telemetry hook; a failure is logged, never raised.
+
+    A best-effort hook already runs off the controller thread, but ``invoke``
+    itself can raise, for example once the registry closed during shutdown.
+    """
+    try:
+        callbacks.invoke(name, borrowed=False, **values)
+    except Exception:
+        logger.warning(
+            "[Controller] Telemetry hook %s failed; ignored", name, exc_info=True
+        )
 
 
 # HTTP retries are immediate; retaining the most recent reports bounds memory
@@ -320,6 +356,31 @@ def _terminal_dispatch_failure(method):
     return wrapped
 
 
+def _report_trainer_rollout_wait(method):
+    """Report whether a training trigger left a ready trainer short of rollouts."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        callbacks = self.application_callbacks
+        if not callbacks.has("trainer_rollout_wait"):
+            return method(self, *args, **kwargs)
+        self._waiting_for_rollouts = False
+        result = method(self, *args, **kwargs)
+        # Colocated rollouts are prepared locally, so the trainer never waits.
+        if self.config.mode != "colocated":
+            emit_controller_telemetry(
+                callbacks,
+                "trainer_rollout_wait",
+                waiting=self._waiting_for_rollouts,
+                pending_rollouts=self.total_pending_rollouts(),
+                required_rollouts=self.config.train.train_batch_per_replica
+                * len(self.get_all_atoms_arrived_replicas()),
+            )
+        return result
+
+    return wrapped
+
+
 class PolicyStatusManager:
     """
     A class to manage the status of a policy.
@@ -340,6 +401,9 @@ class PolicyStatusManager:
     def __init__(self):
         self._lifecycle_lock = threading.RLock()
         self.policy_replicas = {}
+        # Replaced by ``setup`` with the registered hooks.
+        self.application_callbacks = controller_application_callbacks()
+        self._waiting_for_rollouts = False
         # One-shot weight check on the first P2R; ``setup`` takes the data
         # fetcher's decision (config and resume).
         self.weight_sync_check_pending = True
@@ -465,6 +529,7 @@ class PolicyStatusManager:
             custom_logger_fns if custom_logger_fns is not None else []
         )
         self.hook_fns = hook_fns if hook_fns is not None else {}
+        self.application_callbacks = controller_application_callbacks(self.hook_fns)
         self.data_fetcher = data_fetcher
         self.weight_sync_check_pending = getattr(
             data_fetcher, "weight_sync_check_pending", True
@@ -2215,8 +2280,21 @@ class PolicyStatusManager:
         if discarded_count > 0:
             self._settle_samples_on_the_fly(discarded_count, "filter_outdated")
             self._publish_payload_transport_cleanup(rollouts, filtered_rollouts)
+        self._report_outdated_rollouts(
+            "ingest", len(filtered_rollouts), discarded_count
+        )
 
         return filtered_rollouts
+
+    def _report_outdated_rollouts(self, stage: str, accepted: int, dropped: int):
+        if self.application_callbacks.has("outdated_rollouts_filtered"):
+            emit_controller_telemetry(
+                self.application_callbacks,
+                "outdated_rollouts_filtered",
+                stage=stage,
+                accepted=accepted,
+                dropped=dropped,
+            )
 
     def _maybe_arm_transport_cleanup(self, rollout: Rollout) -> None:
         """Arm cleanup tracking on first sight of a transport-prefixed rollout.
@@ -2905,6 +2983,7 @@ class PolicyStatusManager:
                 self.filter_records.get("outdated", 0) + discarded
             )
             self._publish_payload_transport_cleanup(original, accepted)
+        self._report_outdated_rollouts("dispatch", len(accepted), discarded)
 
     def check_checkpoint_saving(self, required_rollouts: int):
         # Decide whether to save checkpoint
@@ -2944,6 +3023,7 @@ class PolicyStatusManager:
 
     @_serialize_policy_lifecycle
     @_terminal_dispatch_failure
+    @_report_trainer_rollout_wait
     def try_trigger_data_fetch_and_training(self):
         if self.terminal_error is not None:
             raise self.terminal_error
@@ -2986,9 +3066,11 @@ class PolicyStatusManager:
 
         training_horizon = self.training_horizon()
 
-        all_ready_or_reduced = (
-            self.all_ready_or_reduced() and self.rollouts_enough_for_one_step()
+        all_ready_or_reduced = self.all_ready_or_reduced()
+        self._waiting_for_rollouts = (
+            all_ready_or_reduced and not self.rollouts_enough_for_one_step()
         )
+        all_ready_or_reduced = all_ready_or_reduced and not self._waiting_for_rollouts
 
         if all_ready_or_reduced:
             if self._payload_lookahead is not None and (
@@ -2999,6 +3081,7 @@ class PolicyStatusManager:
             if self._payload_lookahead is None:
                 self._revalidate_rollouts_before_dispatch()
             if not self.rollouts_enough_for_one_step():
+                self._waiting_for_rollouts = True
                 return
             items_counts = self._dispatch_counts(arrived_replicas)
             required_rollouts = sum(items_counts)

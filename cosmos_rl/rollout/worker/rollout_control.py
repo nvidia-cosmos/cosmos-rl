@@ -1847,6 +1847,7 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                         f"current_weight_version {self.current_weight_version}"
                     )
                     self.current_weight_version = command.weight_step
+                    self.rollout.on_weights_applied(command.weight_step)
                 self.state.set_weight_synced()
         if not command.trainable_only:
             self.non_trainable_params_received = True
@@ -1884,6 +1885,12 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
 
         with self._paused_async_live_weights():
             self._execute_rollout_broadcast(broadcast_command)
+        # Async modes report from the buffer adoption that makes weights live.
+        if (
+            broadcast_command.weight_step is not None
+            and get_async_r2r_sync_mode(self) == AsyncR2RSyncMode.DISABLED
+        ):
+            self.rollout.on_weights_applied(broadcast_command.weight_step)
 
     def r2r_transfer_tensors(
         self, trainable_only: bool

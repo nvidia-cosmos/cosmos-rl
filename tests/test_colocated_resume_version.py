@@ -81,6 +81,7 @@ def test_resume_broadcast_honors_initial_validation_gate():
         worker = SimpleNamespace(
             replica_name="rollout",
             current_weight_version=8,
+            rollout=Mock(),
             config=SimpleNamespace(
                 validation=SimpleNamespace(
                     enable=True, val_before_train=before_train, freq=2

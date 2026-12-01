@@ -25,11 +25,18 @@ def receive(monkeypatch, weight_step, *, current=0, buffered=False):
     worker.non_trainable_params_received = False
     worker._buffer_writing = buffered
     worker.current_weight_version = current
-    # Record the version that generation would see once readiness is published.
+    # Record the version that generation would see once readiness is published,
+    # and the versions reported to the rollout backend before that.
     versions_at_ready = []
+    worker.applied_before_ready = []
     worker.state = SimpleNamespace(
         set_weight_synced=lambda: versions_at_ready.append(
             worker.current_weight_version
+        )
+    )
+    worker.rollout = SimpleNamespace(
+        on_weights_applied=lambda version: worker.applied_before_ready.append(
+            (version, list(versions_at_ready))
         )
     )
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
@@ -51,17 +58,21 @@ def test_bootstrap_transfer_versions_weights_before_readiness(monkeypatch, step)
     worker, versions_at_ready = receive(monkeypatch, step)
     assert versions_at_ready == [step]
     assert worker.current_weight_version == step
+    # The backend learns the version before the replica admits generation.
+    assert worker.applied_before_ready == [(step, [])]
 
 
 def test_unversioned_transfer_keeps_the_current_version(monkeypatch):
     worker, versions_at_ready = receive(monkeypatch, None, current=3)
     assert versions_at_ready == [3]
+    assert worker.applied_before_ready == []
     assert worker.current_weight_version == 3
 
 
 def test_buffered_transfer_leaves_the_live_version_to_adoption(monkeypatch):
     worker, versions_at_ready = receive(monkeypatch, 8, buffered=True)
     assert versions_at_ready == []
+    assert worker.applied_before_ready == []
     assert worker.current_weight_version == 0
 
 

@@ -451,6 +451,8 @@ def _schedule_buffer_adoption(worker) -> None:
     worker._buffer_adopt_event = adopted
     worker._buffer_synced_version = buf_ver
     worker.current_weight_version = worker._buffer_weight_version
+    # The copies are ordered before the next forward on the inference stream.
+    worker.rollout.on_weights_applied(worker.current_weight_version)
     elapsed_ms = (time.monotonic() - t0) * 1000
     # ``superseded`` = buffer versions transferred since the last adopt but
     # jumped over here (never adopted into the live model) -> wasted NCCL

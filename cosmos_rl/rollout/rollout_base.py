@@ -150,6 +150,20 @@ class RolloutBase(ABC):
         """
         pass
 
+    def on_weights_applied(self, weight_version: int):
+        """
+        Hook called after this replica's model starts serving ``weight_version``.
+        The rollout worker calls it after a P2R transfer into this replica, after
+        each R2R broadcast and after a buffered weight adoption. The same version
+        can be reported more than once, in the controller's sync order. It runs
+        on the thread that applied the weights, so it must be quick and must not
+        wait for other replicas. An exception propagates and fails that weight
+        sync, like any other weight-sync error. The default does nothing.
+        Args:
+            weight_version: The policy step whose weights the model now holds.
+        """
+        pass
+
     def shutdown(self):
         """
         Shutdown the engine and release the resources.

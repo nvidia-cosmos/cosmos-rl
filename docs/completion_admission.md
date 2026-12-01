@@ -316,6 +316,68 @@ suppression, original slots and local/remote/bypass failure/shutdown behavior.
 and disaggregated reporting/ingestion. These CPU regressions do not certify
 application-specific CUDA streams or distributed transport readers.
 
+## Controller observation hooks and applied rollout weights
+
+The controller binds these names from the same `hook_fns` (role `"controller"`).
+Policies are checked at controller setup; a wrong policy raises `ValueError`.
+
+```python
+from cosmos_rl.utils.application_callbacks import CallbackRegistration
+
+
+def telemetry(handler):
+    return CallbackRegistration(handler=handler, policy="best_effort")
+
+
+hook_fns = {
+    "trainer_rollout_wait": telemetry(set_wait_gauges),
+    "outdated_rollouts_filtered": telemetry(count_outdated),
+    "rollout_dispatch_inflight": telemetry(set_inflight_gauges),
+}
+```
+
+The telemetry hooks receive only keyword integers, booleans and strings. They
+must use `policy="best_effort"`; they then run on a bounded daemon queue and
+cannot block or fail a controller decision. With no hook registered, the
+controller skips the computation of their values.
+
+- `trainer_rollout_wait(*, waiting, pending_rollouts, required_rollouts)`
+  runs after each training trigger attempt. `waiting` is true when every
+  arrived policy replica is ready but the buffered rollouts, after the dispatch
+  staleness check, do not fill one step. A trainer that is busy, validating or
+  dispatching reports false. `pending_rollouts` counts buffered rollouts after
+  the attempt; `required_rollouts` is `train_batch_per_replica` times the
+  number of arrived policy replicas. Colocated controllers do not call it.
+- `outdated_rollouts_filtered(*, stage, accepted, dropped)` runs on each
+  staleness check. `stage` is `"ingest"` for accepted reports and `"dispatch"`
+  for the recheck of buffered rollouts before a training step.
+- `rollout_dispatch_inflight(*, inflight_rollouts, inflight_ceiling)` runs
+  after each training prompt fetch that the in-flight throttle governs:
+  disaggregated, not SFT, not rollout-only, not validation.
+  `inflight_rollouts` is `samples_on_the_fly` after the fetch.
+  `inflight_ceiling` is the prompt window's ceiling: its step count times
+  `train_batch_per_replica` times the registered policy replicas. The step
+  count is `max_inflight_steps`, capped at `allowed_outdated_steps + 1` when
+  `outdated_rollout_fetch_batch_size` is 0 and staleness is bounded. It is
+  `None` when neither bounds the window. DAPO and rank-affine dispatch skip the
+  window; their hard throttle uses `max_inflight_steps` with whole-prompt
+  rounding and a bounded per-group surplus.
+
+Rollout backends observe weight updates by overriding
+`RolloutBase.on_weights_applied(weight_version)`. The default does nothing. The
+rollout worker calls it after a synchronous P2R transfer into this replica,
+before that transfer marks the replica ready; after each synchronous R2R
+broadcast (source and receivers); after an
+asynchronous buffer adoption into the live model, and after the colocated P2R
+and R2R handlers. Commands without a weight step do not call it. A replica can
+see the same version twice (P2R, then R2R). The method runs on the thread that
+applied the weights, so it must be quick and must not wait for peers; an
+exception fails that weight sync. The TRT-LLM worker, whose engine runs in a
+separate executor process, does not call it.
+
+`tests/test_application_hooks.py` checks registration policies, each hook
+point and the colocated and asynchronous weight paths.
+
 ## Downstream adoption
 
 Applications should decide quality while producing the completion group and
