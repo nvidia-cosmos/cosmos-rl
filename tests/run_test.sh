@@ -137,6 +137,7 @@ run python -m pytest -q tests/test_colocated_first_checkpoint.py
 run python -m pytest -q tests/test_vla_optional_simulator.py
 run python -m pytest -q tests/test_cpu_model_import.py
 run python -m pytest -q tests/test_checkpoint_discovery.py
+run python -m pytest -q tests/test_checkpoint_retention_tiers.py
 run python -m pytest -q tests/test_checkpoint_commit_contract.py
 run python -m pytest -q tests/test_checkpoint_immutable_step.py
 run python -m pytest -q tests/test_resume_selection_contract.py

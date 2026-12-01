@@ -18,6 +18,27 @@ cleanup. This can retain more files than the previous cross-run pruning policy.
 Use one writer job per output directory; this does not add a shared-directory
 writer lock or change which compatible candidate automatic resume selects.
 
+`train.ckpt.retention_tiers` replaces the `max_keep` rotation with tiers of
+`(interval, keep)`. A checkpoint belongs to the tier with the largest interval
+that divides its step, or to the smallest-interval tier when none does (for
+example the final save). Each tier keeps its newest `keep` checkpoints; `-1`
+keeps the whole tier. The best checkpoint and the checkpoint just saved are
+never deleted. With `save_freq = 500`:
+
+```toml
+[train.ckpt]
+save_freq = 500
+retention_tiers = [{ interval = 500, keep = 3 }, { interval = 10000, keep = -1 }]
+```
+
+keeps every 10000-step checkpoint plus the newest three others. Tier
+membership depends only on the step, so a restarted run re-tiers the
+checkpoints it owns. At most 8 checkpoints are deleted per save check, so a
+backlog (for example after turning tiers on for a resumed run) drains over
+several saves. Each interval must be a multiple of `save_freq` unless
+`save_freq_in_epoch` sets the cadence. The default (no tiers) keeps the
+`max_keep` behaviour.
+
 Retention and best-checkpoint links are published only after all expected saving
 ranks' completion markers exist. Async save submission is not a commit. Pending
 housekeeping is revisited at save checks, owned-writer joins and finalization;
@@ -69,6 +90,7 @@ Portable regressions (also included in `tests/run_test.sh`):
 
 ```bash
 python -m pytest -q tests/test_checkpoint_discovery.py
+python -m pytest -q tests/test_checkpoint_retention_tiers.py
 python -m pytest -q tests/test_checkpoint_commit_contract.py
 python -m pytest -q tests/test_checkpoint_immutable_step.py
 python -m pytest -q tests/test_resume_selection_contract.py

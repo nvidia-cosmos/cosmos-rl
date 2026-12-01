@@ -49,6 +49,57 @@ def _step_dir_sort_key(dir_path: str) -> int:
     return -9999
 
 
+# Tiered retention deletes at most this many checkpoints per save check. Turning
+# tiers on for a resumed run can make many checkpoints due at once; the cap
+# spreads that backlog over saves instead of stalling one (async deletions are
+# drained before the next save starts).
+MAX_TIERED_DELETIONS_PER_SAVE = 8
+
+
+def select_tiered_deletions(
+    step_dirs: List[str],
+    tiers: List[Tuple[int, int]],
+    is_protected: Callable[[str], bool],
+    max_deletions: Optional[int] = None,
+) -> List[str]:
+    """Return the step dirs that tiered retention deletes.
+
+    A step dir belongs to the tier with the largest interval that divides its
+    step, or to the smallest-interval tier when none does. Each tier keeps its
+    newest ``keep`` dirs (all of them for ``keep == -1``). A protected dir is
+    never returned and still takes its slot, so a tier holds an extra dir once
+    a protected one falls out of its window. Tier membership depends only on
+    the step, so the result does not depend on how often this ran before.
+
+    Args:
+        step_dirs: Checkpoint dirs named ``step_<n>``, in any order.
+        tiers: ``(interval, keep)`` pairs sorted by ascending interval.
+        is_protected: True for a dir that must survive (best, just saved).
+        max_deletions: Cap on the result, the smallest tier's oldest dirs
+            first. None returns everything due.
+    """
+
+    def tier_of(step_dir):
+        step = _step_dir_sort_key(step_dir)
+        tier = 0
+        for index, (interval, _) in enumerate(tiers):
+            if step % interval == 0:
+                tier = index
+        return tier
+
+    due = []
+    for index, (_, keep) in enumerate(tiers):
+        if keep == -1:
+            continue
+        members = sorted(
+            (d for d in step_dirs if tier_of(d) == index), key=_step_dir_sort_key
+        )
+        due += [
+            d for d in members[: max(0, len(members) - keep)] if not is_protected(d)
+        ]
+    return due[:max_deletions]
+
+
 def _same_checkpoint_state(saved, current) -> bool:
     """Exact local-state comparison; never issue a DTensor collective.
 
@@ -102,6 +153,9 @@ class CheckpointMananger:
         self.parallel_dims = parallel_dims
         self.global_rank = global_rank
         self.max_keep = config.train.ckpt.max_keep
+        self.retention_tiers = [
+            (tier.interval, tier.keep) for tier in config.train.ckpt.retention_tiers
+        ]
         self.metric = metric
         self.save_mode = config.train.ckpt.save_mode
         self.ckpt_output_dir = os.path.join(config.train.output_dir, "checkpoints")
@@ -430,6 +484,15 @@ class CheckpointMananger:
                 logger.info(f"Removed old safetensors: {safetensors_dir}")
         except Exception as e:
             logger.error(f"Error deleting checkpoint {ckpt_dir}: {e}")
+
+    def _schedule_checkpoint_deletion(self, ckpt_dir: str):
+        """Delete now, or on the executor (drained before the next save) in async mode."""
+        if self.save_mode == "async" and hasattr(self, "executor"):
+            self.pre_save_futures.append(
+                self.executor.submit(self._delete_checkpoint, ckpt_dir)
+            )
+        else:
+            self._delete_checkpoint(ckpt_dir)
 
     @staticmethod
     def get_rng_state():
@@ -972,7 +1035,21 @@ class CheckpointMananger:
             # checkpoints exceeds the max_keep.
             # Never delete the checkpoint that was just saved. If all older checkpoints
             # are protected as best, temporarily exceed max_keep.
-            if len(self.saved_ckpt_step_dirs) > self.max_keep and self.max_keep != -1:
+            # retention_tiers, when set, replaces the max_keep rotation.
+            if self.retention_tiers:
+                for step_to_delete in select_tiered_deletions(
+                    self.saved_ckpt_step_dirs,
+                    self.retention_tiers,
+                    is_protected=lambda saved_dir: (
+                        os.path.abspath(saved_dir) == step_ckpt_abs_path
+                        or self._is_ckpt_dir_linked_as_best(saved_dir)
+                    ),
+                    max_deletions=MAX_TIERED_DELETIONS_PER_SAVE,
+                ):
+                    self.saved_ckpt_step_dirs.remove(step_to_delete)
+                    logger.info(f"Deleting {step_to_delete}")
+                    self._schedule_checkpoint_deletion(step_to_delete)
+            elif len(self.saved_ckpt_step_dirs) > self.max_keep and self.max_keep != -1:
                 step_to_delete = next(
                     (
                         saved_dir
@@ -986,14 +1063,7 @@ class CheckpointMananger:
                 if step_to_delete is not None:
                     self.saved_ckpt_step_dirs.remove(step_to_delete)
                     logger.info(f"Deleting {step_to_delete}")
-                    if self.save_mode == "async" and hasattr(self, "executor"):
-                        self.pre_save_futures.append(
-                            self.executor.submit(
-                                self._delete_checkpoint, step_to_delete
-                            )
-                        )
-                    else:
-                        self._delete_checkpoint(step_to_delete)
+                    self._schedule_checkpoint_deletion(step_to_delete)
                 else:
                     logger.info(
                         "Keeping both the current and best checkpoints; "

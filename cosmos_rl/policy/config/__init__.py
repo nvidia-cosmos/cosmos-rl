@@ -236,6 +236,22 @@ class SFTDataConfig(BaseModel):
         return self
 
 
+class CheckpointRetentionTier(BaseModel):
+    interval: int = Field(
+        gt=0,
+        description="Step interval of this tier. A checkpoint belongs to the tier with the largest interval that divides its step, or to the smallest-interval tier when none does.",
+    )
+    keep: int = Field(
+        description="Number of newest checkpoints this tier keeps. -1 keeps all of them.",
+    )
+
+    @model_validator(mode="after")
+    def check_params_value(self):
+        if self.keep < 1 and self.keep != -1:
+            raise ValueError(f"keep must be positive or -1, got {self.keep}")
+        return self
+
+
 class CheckpointConfig(BaseModel):
     enable_checkpoint: bool = Field(
         default=False,
@@ -257,6 +273,10 @@ class CheckpointConfig(BaseModel):
     max_keep: int = Field(
         default=5,
         description="Maximum number of completed checkpoints to keep in the current run's output directory. Checkpoints discovered in other runs are not deleted. If set to -1, all checkpoints will be kept.",
+    )
+    retention_tiers: List[CheckpointRetentionTier] = Field(
+        default_factory=list,
+        description="Tiered checkpoint retention, e.g. [{interval = 500, keep = 3}, {interval = 10000, keep = -1}] keeps every 10000-step checkpoint plus the newest three others. Each tier keeps its newest `keep` checkpoints; the best checkpoint is never deleted. When set, `max_keep` is ignored. Each interval must be a multiple of `save_freq` unless `save_freq_in_epoch` sets the cadence. Empty (default) uses `max_keep`.",
     )
     export_safetensors: bool = Field(
         default=True,
@@ -304,6 +324,22 @@ class CheckpointConfig(BaseModel):
             raise ValueError(
                 f"save_freq must be greater than 0 when save_freq_in_epoch disabled, got {self.save_freq}"
             )
+        if self.retention_tiers:
+            self.retention_tiers = sorted(
+                self.retention_tiers, key=lambda t: t.interval
+            )
+            intervals = [tier.interval for tier in self.retention_tiers]
+            if len(set(intervals)) != len(intervals):
+                raise ValueError(
+                    f"retention_tiers intervals must be unique, got {intervals}"
+                )
+            if self.save_freq_in_epoch <= 0:
+                # Off-cadence tiers would only ever hold common multiples.
+                off_cadence = [i for i in intervals if i % self.save_freq]
+                if off_cadence:
+                    raise ValueError(
+                        f"retention_tiers intervals {off_cadence} must be multiples of save_freq={self.save_freq}"
+                    )
         return self
 
 
