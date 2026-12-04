@@ -74,6 +74,14 @@ def _window_inflight_steps(policy) -> Optional[int]:
     return steps
 
 
+def _checkpoint_actor_inflight_steps(policy) -> Optional[int]:
+    """Training steps of rollouts ``checkpoint_actor`` lets be in flight."""
+    outdated_limit = outdated_steps_limit(policy)
+    return policy.max_inflight_steps or (
+        None if outdated_limit is None else outdated_limit + 1
+    )
+
+
 def _fatal_publication(error):
     logger.critical("Controller publication failed; terminating execution: %s", error)
     os._exit(86)
@@ -393,7 +401,11 @@ maxmemory-policy noeviction
             and self.config.train.train_policy.type != "sft"
             and not _is_rollout_only(self)
         ):
-            inflight_steps = _window_inflight_steps(self.config.train.train_policy)
+            inflight_steps = (
+                _checkpoint_actor_inflight_steps(self.config.train.train_policy)
+                if checkpoint_actor(self.config)
+                else _window_inflight_steps(self.config.train.train_policy)
+            )
             emit_controller_telemetry(
                 status.application_callbacks,
                 "rollout_dispatch_inflight",
@@ -912,10 +924,7 @@ maxmemory-policy noeviction
         if status.training_finished():
             return [], True
         policy = self.config.train.train_policy
-        outdated_limit = outdated_steps_limit(policy)
-        inflight = policy.max_inflight_steps or (
-            None if outdated_limit is None else outdated_limit + 1
-        )
+        inflight = _checkpoint_actor_inflight_steps(policy)
         if inflight is not None:
             remaining = max(
                 0,

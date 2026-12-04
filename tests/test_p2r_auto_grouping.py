@@ -103,6 +103,24 @@ def test_auto_resolves_once() -> None:
     assert worker._p2r_recv_groups_per_round() == constant.P2R_AUTO_GROUPS_PER_ROUND
 
 
+def test_auto_resolves_full_and_trainable_only_independently() -> None:
+    # Frozen p0 is float32 (needs a temporary on bootstrap), while trainable p1
+    # lands in place. Trainable-only syncs should still group receives.
+    worker = _rollout(-1, (torch.float32, {}), (torch.bfloat16, ROWS))
+    worker.trainable_params = {"p1"}
+    assert worker._p2r_recv_groups_per_round(trainable_only=False) == 0
+    assert (
+        worker._p2r_recv_groups_per_round(trainable_only=True)
+        == constant.P2R_AUTO_GROUPS_PER_ROUND
+    )
+    # Each mode caches its own decision once resolved.
+    worker.weight_inplace_view_map["p1"] = torch.zeros(4, 4, dtype=torch.float32)
+    assert (
+        worker._p2r_recv_groups_per_round(trainable_only=True)
+        == constant.P2R_AUTO_GROUPS_PER_ROUND
+    )
+
+
 @pytest.mark.parametrize("configured", [0, 4])
 def test_explicit_sizes_ignore_the_receive_views(configured) -> None:
     worker = _rollout(configured, (torch.float32, COLUMNS))

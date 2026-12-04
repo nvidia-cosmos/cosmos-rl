@@ -126,7 +126,12 @@ def main():
         env={
             **os.environ,
             "PYTHONPATH": os.pathsep.join(
-                [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH", "")]
+                p
+                for p in (
+                    str(Path(__file__).resolve().parent),
+                    os.environ.get("PYTHONPATH", ""),
+                )
+                if p
             ),
         },
     )

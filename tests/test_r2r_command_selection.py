@@ -35,7 +35,9 @@ def worker(*, synced, frozen_received, broadcast_all=False):
     instance.global_commnicator_idex = 7
     instance.inference_stream = SimpleNamespace(synchronize=Mock())
     parameters = {"trainable": torch.ones(2), "frozen": torch.zeros(3)}
-    instance.rollout = SimpleNamespace(model_param_map=lambda mapper: parameters)
+    instance.rollout = SimpleNamespace(
+        model_param_map=lambda mapper: parameters, on_weights_applied=Mock()
+    )
     instance.validation_flag = threading.Event()
     return instance, parameters
 

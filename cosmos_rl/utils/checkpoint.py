@@ -73,11 +73,13 @@ def select_tiered_deletions(
 
     Args:
         step_dirs: Checkpoint dirs named ``step_<n>``, in any order.
-        tiers: ``(interval, keep)`` pairs sorted by ascending interval.
+        tiers: ``(interval, keep)`` pairs (sorted internally by ascending
+            interval).
         is_protected: True for a dir that must survive (best, just saved).
         max_deletions: Cap on the result, the smallest tier's oldest dirs
             first. None returns everything due.
     """
+    tiers = sorted(tiers, key=lambda tier: tier[0])
 
     def tier_of(step_dir):
         step = _step_dir_sort_key(step_dir)

@@ -23,19 +23,34 @@ def save_safetensors_file(tensors, filename, metadata=None):
     try:
         mode = stat.S_IMODE(os.stat(filename).st_mode)
     except FileNotFoundError:
-        mode = _new_file_mode(os.path.dirname(os.path.abspath(filename)))
+        mode = _new_file_mode(
+            os.path.dirname(os.path.abspath(filename)), _current_umask_key()
+        )
     save_file(tensors, filename, metadata=metadata)
     os.chmod(filename, mode)
 
 
+def _current_umask_key():
+    """Read the process umask without toggling it, so cache keys stay fresh."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as status:
+            for line in status:
+                if line.startswith("Umask:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        return None
+    return None
+
+
 @functools.lru_cache(maxsize=64)
-def _new_file_mode(directory):
+def _new_file_mode(directory, umask_key=None):
     """Mode of a file freshly created in ``directory`` (umask and default ACL applied).
 
     Probing a file avoids os.umask(), which is process-wide and not safe to
     toggle from the background export thread. One probe per directory serves
-    every shard of an export.
+    every shard of an export while the umask is unchanged.
     """
+    del umask_key
     probe = os.path.join(directory, f".{uuid.uuid4().hex}.mode")
     fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:

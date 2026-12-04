@@ -111,11 +111,46 @@ def test_watchdog_is_a_daemon_timer(monkeypatch):
         timer.cancel()
 
 
-def test_config_default_disables_exit_and_rejects_non_positive():
+def test_watchdog_flushes_logs_and_stdio_before_exit(monkeypatch):
+    import logging
+
+    events = []
+    exited = threading.Event()
+
+    class RecordingHandler(logging.Handler):
+        def emit(self, record):
+            events.append("emit")
+
+        def flush(self):
+            events.append("handler")
+
+    class RecordingStream:
+        def __init__(self, name):
+            self.name = name
+
+        def flush(self):
+            events.append(self.name)
+
+    def fake_exit(code):
+        events.append(("exit", code))
+        exited.set()
+
+    monkeypatch.setattr(rollout_control.logger, "handlers", [RecordingHandler()])
+    monkeypatch.setattr(rollout_control.sys, "stdout", RecordingStream("stdout"))
+    monkeypatch.setattr(rollout_control.sys, "stderr", RecordingStream("stderr"))
+    monkeypatch.setattr(rollout_control.os, "_exit", fake_exit)
+
+    rollout_control._arm_failure_exit_watchdog(0.02, "test")
+    assert exited.wait(2), "watchdog did not fire"
+    assert events == ["emit", "handler", "stdout", "stderr", ("exit", 1)]
+
+
+@pytest.mark.parametrize("bad_value", [0, -1, float("inf"), float("nan")])
+def test_config_default_disables_exit_and_rejects_invalid_values(bad_value):
     assert Config().rollout.failure_exit_timeout_s is None
     assert RolloutConfig(failure_exit_timeout_s=120).failure_exit_timeout_s == 120.0
     with pytest.raises(pydantic.ValidationError):
-        RolloutConfig(failure_exit_timeout_s=0)
+        RolloutConfig(failure_exit_timeout_s=bad_value)
 
 
 def _run(worker):

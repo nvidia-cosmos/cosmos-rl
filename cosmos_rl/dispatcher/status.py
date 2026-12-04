@@ -531,8 +531,11 @@ class PolicyStatusManager:
         self.hook_fns = hook_fns if hook_fns is not None else {}
         self.application_callbacks = controller_application_callbacks(self.hook_fns)
         self.data_fetcher = data_fetcher
+        default_weight_sync_check = getattr(
+            getattr(config, "train", None), "initial_weight_sync_check", True
+        )
         self.weight_sync_check_pending = getattr(
-            data_fetcher, "weight_sync_check_pending", True
+            data_fetcher, "weight_sync_check_pending", default_weight_sync_check
         )
 
         self.recompute_total_steps()
@@ -1124,6 +1127,9 @@ class PolicyStatusManager:
         Shutdown the status manager.
         """
         self.policy_init_done = False
+        callbacks = getattr(self, "application_callbacks", None)
+        if callbacks is not None:
+            callbacks.close()
 
     @_serialize_policy_lifecycle
     def unregister(self, replica_name: str):

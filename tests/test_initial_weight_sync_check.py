@@ -80,3 +80,22 @@ def test_each_controller_owns_its_check():
     enabled = controller(enabled=True)
     assert published_checks(disabled, 1) == [False]
     assert published_checks(enabled, 1) == [True]
+
+
+def test_setup_falls_back_to_config_when_data_fetcher_omits_flag():
+    config = SimpleNamespace(
+        train=SimpleNamespace(
+            initial_weight_sync_check=False,
+            resume=False,
+            train_policy=SimpleNamespace(type="grpo"),
+        )
+    )
+    status = PolicyStatusManager()
+    status.setup(
+        config,
+        redis_handler=Mock(),
+        data_fetcher=SimpleNamespace(),
+        remain_samples_num=0,
+        samples_per_epoch=0,
+    )
+    assert published_checks(status, 1) == [False]

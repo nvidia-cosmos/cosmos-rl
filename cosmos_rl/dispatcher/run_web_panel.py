@@ -469,6 +469,17 @@ async def lifespan(app: FastAPI):
         except BaseException as error:
             if first_error is None:
                 first_error = error
+        status_callbacks = getattr(
+            getattr(controller, "policy_status_manager", None),
+            "application_callbacks",
+            None,
+        )
+        try:
+            if status_callbacks is not None:
+                await asyncio.to_thread(status_callbacks.close)
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
         if primary_error is None and first_error is not None:
             raise first_error
 

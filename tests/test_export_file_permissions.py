@@ -63,6 +63,11 @@ def test_shards_of_one_directory_share_one_probe(tmp_path, monkeypatch, umask):
         save_safetensors_file({"weight": torch.ones(1)}, tmp_path / f"{index}.st")
     assert len(probes) == 1
     assert {mode(tmp_path / f"{index}.st") for index in range(3)} == {0o664}
+    # A umask change in the same directory re-probes rather than reusing a stale mode.
+    umask(0o077)
+    save_safetensors_file({"weight": torch.ones(1)}, tmp_path / "private.st")
+    assert mode(tmp_path / "private.st") == 0o600
+    assert len(probes) == 2
 
 
 def test_overwrite_keeps_existing_mode_and_writes_metadata(

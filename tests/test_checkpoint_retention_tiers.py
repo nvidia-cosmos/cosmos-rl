@@ -110,6 +110,17 @@ def test_pruning_a_whole_run_at_once_matches_pruning_after_every_save():
     assert sorted(step_of(d) for d in on_disk if d not in due) == incremental
 
 
+def test_select_tiered_deletions_handles_unsorted_tiers():
+    on_disk = [step_dir(s) for s in range(100, 3001, 100)]
+    sorted_due = select_tiered_deletions(
+        on_disk, [(100, 2), (1000, 2)], lambda d: False
+    )
+    unsorted_due = select_tiered_deletions(
+        on_disk, [(1000, 2), (100, 2)], lambda d: False
+    )
+    assert unsorted_due == sorted_due
+
+
 def test_config_sorts_tiers_and_keeps_each_keep_with_its_interval():
     config = CheckpointConfig(
         save_freq=100,

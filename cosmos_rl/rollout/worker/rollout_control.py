@@ -14,7 +14,9 @@
 # limitations under the License.
 
 import collections
+import logging
 import os
+import sys
 import time
 import threading
 import uuid
@@ -151,12 +153,28 @@ def _arm_failure_exit_watchdog(timeout_s: float, replica_name: str) -> threading
     """
 
     def expire():
-        logger.error(
-            "[Rollout] %s did not exit within %.1fs after a work failure; "
-            "forcing process exit",
-            replica_name,
-            timeout_s,
-        )
+        try:
+            logger.error(
+                "[Rollout] %s did not exit within %.1fs after a work failure; "
+                "forcing process exit",
+                replica_name,
+                timeout_s,
+            )
+        except Exception:
+            pass
+        # os._exit skips Python buffer flushes; flush handlers and stdio so
+        # redirected logs (e.g. under SLURM) keep the failure and exit lines.
+        for handler in list(logger.handlers) + list(logging.getLogger().handlers):
+            try:
+                handler.flush()
+            except Exception:
+                pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except Exception:
+                pass
         os._exit(1)
 
     timer = threading.Timer(timeout_s, expire)
@@ -967,26 +985,39 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                 f"[Rollout] Obtained {len(self.trainable_params)} trainable params after weight unsplit."
             )
 
-    def _p2r_recv_groups_per_round(self) -> int:
-        """P2R receive groups per NCCL round, resolving the auto setting once.
+    def _p2r_recv_groups_per_round(self, trainable_only: bool = False) -> int:
+        """P2R receive groups per NCCL round, resolving the auto setting once per mode.
 
         With ``train.p2r_sync_groups_per_round = -1`` this rank groups
         ``constant.P2R_AUTO_GROUPS_PER_ROUND`` receives per round when every
-        receive lands in place, and one otherwise. A receive that needs a
-        temporary (see ``_p2r_recv_temporary_reason``) holds it until its round
-        flushes, so a grouped round would hold one per receive. The decision
-        uses the views this rank actually receives into. Only this rank's
-        receives change shape; the policy keeps its own setting.
+        receive for this transfer lands in place, and one otherwise. A receive
+        that needs a temporary (see ``_p2r_recv_temporary_reason``) holds it
+        until its round flushes, so a grouped round would hold one per receive.
+        Resolved separately for full and ``trainable_only`` transfers so frozen
+        parameters that need temporaries on bootstrap do not disable grouping
+        for subsequent trainable-only rounds. Only this rank's receives change
+        shape; the policy keeps its own setting.
         """
         configured = constant.get_p2r_nccl_group_size(self.config)
         if configured != constant.P2R_SYNC_GROUPS_AUTO:
             return configured
-        resolved = getattr(self, "_p2r_auto_groups_per_round", None)
-        if resolved is None:
+        cache = getattr(self, "_p2r_auto_groups_per_round", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._p2r_auto_groups_per_round = cache
+        if trainable_only not in cache:
             transfer_dtype = str2torch_dtype(self.config.train.transfer_dtype)
+            trainable = (
+                getattr(self, "trainable_params", None) if trainable_only else None
+            )
             reasons = collections.Counter()
             for insts_group in self.policy_to_rollout_recv_insts:
                 for param_insts in insts_group.param_instructions:
+                    if (
+                        trainable is not None
+                        and param_insts.param_name not in trainable
+                    ):
+                        continue
                     target = self.weight_inplace_view_map[param_insts.param_name]
                     if isinstance(target, torch.distributed.tensor.DTensor):
                         target = target.to_local()
@@ -998,12 +1029,14 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                         )
                         if reason is not None:
                             reasons[reason] += 1
+            scope = " (trainable_only)" if trainable_only else ""
             if reasons:
                 resolved = 0
                 logger.info(
-                    "[Rollout] P2R receives one group per round: %s, so grouped "
+                    "[Rollout] P2R%s receives one group per round: %s, so grouped "
                     "receives would each hold a temporary until the round "
                     "completes.",
+                    scope,
                     ", ".join(
                         f"{count} receives {reason}"
                         for reason, count in sorted(reasons.items())
@@ -1011,9 +1044,13 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                 )
             else:
                 resolved = constant.P2R_AUTO_GROUPS_PER_ROUND
-                logger.info("[Rollout] P2R receives %d groups per round.", resolved)
-            self._p2r_auto_groups_per_round = resolved
-        return resolved
+                logger.info(
+                    "[Rollout] P2R%s receives %d groups per round.",
+                    scope,
+                    resolved,
+                )
+            cache[trainable_only] = resolved
+        return cache[trainable_only]
 
     def recv_weight_shard(
         self,
@@ -1759,7 +1796,9 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
             transferred_params_cnt = 0
             skipped_groups_cnt = 0
             transferred_groups_cnt = 0
-            p2r_group_size = self._p2r_recv_groups_per_round()
+            p2r_group_size = self._p2r_recv_groups_per_round(
+                trainable_only=command.trainable_only
+            )
 
             for sync_round in iter_p2r_sync_rounds(
                 self.policy_to_rollout_recv_insts,
@@ -1885,12 +1924,6 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
 
         with self._paused_async_live_weights():
             self._execute_rollout_broadcast(broadcast_command)
-        # Async modes report from the buffer adoption that makes weights live.
-        if (
-            broadcast_command.weight_step is not None
-            and get_async_r2r_sync_mode(self) == AsyncR2RSyncMode.DISABLED
-        ):
-            self.rollout.on_weights_applied(broadcast_command.weight_step)
 
     def r2r_transfer_tensors(
         self, trainable_only: bool
@@ -1980,8 +2013,6 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     bytes_broadcast / (1024 * 1024),
                     elapsed,
                 )
-                if not self.state.weight_synced():
-                    self.state.set_weight_synced()
                 # This path transferred the full state regardless of the
                 # command's trainable-only optimization hint.
                 self.non_trainable_params_received = True
@@ -2026,7 +2057,6 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     assert not trainable_only, (
                         "[Rollout] Trainable only must be set to False for the first broadcast."
                     )
-                    self.state.set_weight_synced()
 
                 logger.info(
                     f"[Rollout] Finished broadcasting of parameters to all replicas. {transferred_params_cnt} unsplitted params transferred (trainable_only={trainable_only})."
@@ -2062,6 +2092,10 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     f"current_step: {current_step} must be greater than or equal to self.current_weight_version: {self.current_weight_version}"
                 )
                 self.current_weight_version = current_step
+                # Run inside _paused_async_live_weights and before set_weight_synced
+                # so generation cannot observe the new weights ahead of the hook
+                # and hook errors fail the weight sync cleanly.
+                self.rollout.on_weights_applied(current_step)
             else:
                 current_step = self.current_weight_version
 

@@ -1056,7 +1056,7 @@ class TrainingConfig(BaseModel):
         "'steps to drop' knob -- any number of intermediate trainer steps "
         "collapse to a single pending round (always the latest weights). "
         "Reduces wasted weight transfers when the trainer outruns rollout drain. "
-        "Only active for off-policy runs (allowed_outdated_steps > 0); ignored "
+        "Only active for off-policy runs (allowed_outdated_steps != 0); ignored "
         "for on-policy, which requires step-exact weight sync.",
     )
     deterministic: bool = Field(
@@ -1777,6 +1777,7 @@ class RolloutConfig(BaseModel):
     failure_exit_timeout_s: Optional[float] = Field(
         default=None,
         gt=0,
+        allow_inf_nan=False,
         description=(
             "Opt-in exit deadline for a disaggregated rollout process whose work "
             "loop failed. When set, a daemon timer armed before teardown calls "

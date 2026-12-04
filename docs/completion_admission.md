@@ -367,7 +367,8 @@ Rollout backends observe weight updates by overriding
 `RolloutBase.on_weights_applied(weight_version)`. The default does nothing. The
 rollout worker calls it after a synchronous P2R transfer into this replica,
 before that transfer marks the replica ready; after each synchronous R2R
-broadcast (source and receivers); after an
+broadcast (source and receivers, before marking a receiving replica ready and
+while async live-weight generation is paused); after an
 asynchronous buffer adoption into the live model, and after the colocated P2R
 and R2R handlers. Commands without a weight step do not call it. A replica can
 see the same version twice (P2R, then R2R). The method runs on the thread that
