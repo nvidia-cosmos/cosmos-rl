@@ -236,6 +236,22 @@ class SFTDataConfig(BaseModel):
         return self
 
 
+class CheckpointRetentionTier(BaseModel):
+    interval: int = Field(
+        gt=0,
+        description="Step interval of this tier. A checkpoint belongs to the tier with the largest interval that divides its step, or to the smallest-interval tier when none does.",
+    )
+    keep: int = Field(
+        description="Number of newest checkpoints this tier keeps. -1 keeps all of them.",
+    )
+
+    @model_validator(mode="after")
+    def check_params_value(self):
+        if self.keep < 1 and self.keep != -1:
+            raise ValueError(f"keep must be positive or -1, got {self.keep}")
+        return self
+
+
 class CheckpointConfig(BaseModel):
     enable_checkpoint: bool = Field(
         default=False,
@@ -257,6 +273,10 @@ class CheckpointConfig(BaseModel):
     max_keep: int = Field(
         default=5,
         description="Maximum number of completed checkpoints to keep in the current run's output directory. Checkpoints discovered in other runs are not deleted. If set to -1, all checkpoints will be kept.",
+    )
+    retention_tiers: List[CheckpointRetentionTier] = Field(
+        default_factory=list,
+        description="Tiered checkpoint retention, e.g. [{interval = 500, keep = 3}, {interval = 10000, keep = -1}] keeps every 10000-step checkpoint plus the newest three others. Each tier keeps its newest `keep` checkpoints; the best checkpoint is never deleted. When set, `max_keep` is ignored. Each interval must be a multiple of `save_freq` unless `save_freq_in_epoch` sets the cadence. Empty (default) uses `max_keep`.",
     )
     export_safetensors: bool = Field(
         default=True,
@@ -304,6 +324,22 @@ class CheckpointConfig(BaseModel):
             raise ValueError(
                 f"save_freq must be greater than 0 when save_freq_in_epoch disabled, got {self.save_freq}"
             )
+        if self.retention_tiers:
+            self.retention_tiers = sorted(
+                self.retention_tiers, key=lambda t: t.interval
+            )
+            intervals = [tier.interval for tier in self.retention_tiers]
+            if len(set(intervals)) != len(intervals):
+                raise ValueError(
+                    f"retention_tiers intervals must be unique, got {intervals}"
+                )
+            if self.save_freq_in_epoch <= 0:
+                # Off-cadence tiers would only ever hold common multiples.
+                off_cadence = [i for i in intervals if i % self.save_freq]
+                if off_cadence:
+                    raise ValueError(
+                        f"retention_tiers intervals {off_cadence} must be multiples of save_freq={self.save_freq}"
+                    )
         return self
 
 
@@ -368,6 +404,12 @@ class RemoteRewardConfig(BaseModel):
         "For example, with batch_size=48: training (24 completions/payload) sends 2 payloads per request; "
         "validation (1 completion/payload) sends 48 payloads per request.",
     )
+
+
+def outdated_steps_limit(train_policy: Any) -> Optional[int]:
+    """Return `allowed_outdated_steps`, or None when staleness is unbounded (-1)."""
+    allowed = train_policy.allowed_outdated_steps
+    return None if allowed < 0 else allowed
 
 
 class GrpoConfig(BaseModel):
@@ -609,9 +651,13 @@ class GrpoConfig(BaseModel):
 
     allowed_outdated_steps: int = Field(
         default=4,
+        ge=-1,
         description="Allowed outdated-async steps for rollout engine. "
         "If the number of left uncompleted rollout samples is larger than the `(allowed_outdated_steps + 1) * n_policy_replicas * train_batch_per_replica`, "
-        "then rollout engine traffic will be throttled. ",
+        "then rollout engine traffic will be throttled. "
+        "-1 means unbounded: no prompt or rollout is rejected or filtered for "
+        "its weight version, the soft throttle is off, and only "
+        "`max_inflight_steps` bounds dispatch.",
     )
 
     on_policy: bool = Field(
@@ -636,11 +682,13 @@ class GrpoConfig(BaseModel):
             "of one global training batch.  When the number of pending samples "
             "reaches max_inflight_steps * n_policy_replicas * train_batch_per_replica, "
             "all new prompt requests are rejected until the policy catches up.  "
-            "Auto-clamped to >= allowed_outdated_steps + 1 so the standard soft "
-            "throttle fires first.  For DAPO, the soft throttle threshold is "
-            "higher (scaled by max_retry_for_on_policy), so set this value "
-            "above that threshold if you want soft-before-hard ordering.  "
-            "None disables the hard throttle."
+            "An explicit value is kept as set: below allowed_outdated_steps + 1 "
+            "the hard throttle engages before the soft throttle.  For DAPO, the "
+            "soft throttle threshold is higher (scaled by "
+            "max_retry_for_on_policy), so set this value above that threshold "
+            "if you want soft-before-hard ordering.  None disables the hard "
+            "throttle.  With allowed_outdated_steps = -1 this is the only "
+            "bound on dispatch."
         ),
     )
 
@@ -744,14 +792,11 @@ class GrpoConfig(BaseModel):
                 logger.warning(
                     "DAPO is enabled, so outdated_rollout_fetch_batch_size is set to 128 as a large value."
                 )
-        if self.max_inflight_steps is not None:
-            min_allowed = self.allowed_outdated_steps + 1
-            if self.max_inflight_steps < min_allowed:
-                logger.warning(
-                    f"max_inflight_steps ({self.max_inflight_steps}) is below "
-                    f"allowed_outdated_steps + 1 ({min_allowed}); raising to {min_allowed}."
-                )
-                self.max_inflight_steps = min_allowed
+        if self.max_inflight_steps is not None and self.max_inflight_steps < 1:
+            raise ValueError(
+                f"max_inflight_steps must be at least 1 when set; got "
+                f"{self.max_inflight_steps}, which admits no prompt."
+            )
         if self.uncentralized_training and self.variant != "grpo":
             raise ValueError(
                 "Uncentralized training is only suitable for GRPO, but the current variant is {}. Please make sure this is intended.".format(
@@ -979,10 +1024,27 @@ class TrainingConfig(BaseModel):
     )
     p2r_sync_groups_per_round: int = Field(
         default=0,
-        ge=0,
+        ge=-1,
         description=(
             "Number of globally ordered parameter groups per P2R NCCL round. "
-            "Zero disables NCCL grouping."
+            "Zero disables NCCL grouping. -1 (auto) groups the rollout's "
+            "receives 64 per round when every receive lands in place, that is "
+            "when each received shard is contiguous, on the rollout device and "
+            "already in transfer_dtype, and otherwise receives one group per "
+            "round: a receive that needs a temporary holds it until its round "
+            "completes. With -1 the policy sends one group per round, and the "
+            "TensorRT-LLM rollout also receives one group per round."
+        ),
+    )
+    initial_weight_sync_check: bool = Field(
+        default=True,
+        description=(
+            "On the first policy-to-rollout weight transfer of a fresh run, "
+            "verify that the weights the rollout loaded itself equal the "
+            "received policy weights. Set False when the policy and rollout "
+            "models start from independently initialized or differently "
+            "loaded weights, where the check fails by design. Resumed runs "
+            "never run the check."
         ),
     )
     coalesce_weight_sync: bool = Field(
@@ -994,7 +1056,7 @@ class TrainingConfig(BaseModel):
         "'steps to drop' knob -- any number of intermediate trainer steps "
         "collapse to a single pending round (always the latest weights). "
         "Reduces wasted weight transfers when the trainer outruns rollout drain. "
-        "Only active for off-policy runs (allowed_outdated_steps > 0); ignored "
+        "Only active for off-policy runs (allowed_outdated_steps != 0); ignored "
         "for on-policy, which requires step-exact weight sync.",
     )
     deterministic: bool = Field(
@@ -1085,14 +1147,14 @@ class TrainingConfig(BaseModel):
         # Weight-sync coalescing is an off-policy-only optimization: it
         # intentionally lets rollouts run slightly stale, which on-policy (and
         # allowed_outdated_steps == 0) cannot tolerate.  Disable it rather than
-        # silently mis-sync.
+        # silently mis-sync.  -1 (unbounded) is off-policy too.
         if self.coalesce_weight_sync:
-            outdated_ok = getattr(self.train_policy, "allowed_outdated_steps", 0) > 0
+            outdated_ok = getattr(self.train_policy, "allowed_outdated_steps", 0) != 0
             on_policy = getattr(self.train_policy, "on_policy", False)
             if on_policy or not outdated_ok:
                 logger.warning(
                     "coalesce_weight_sync requires off-policy training with "
-                    "allowed_outdated_steps > 0 (on_policy=%s, "
+                    "allowed_outdated_steps != 0 (on_policy=%s, "
                     "allowed_outdated_steps=%s); disabling it.",
                     on_policy,
                     getattr(self.train_policy, "allowed_outdated_steps", 0),
@@ -1655,6 +1717,15 @@ class RolloutConfig(BaseModel):
         gt=0,
         description="Maximum packed R2R transfer size in bytes.",
     )
+    r2r_sync_group_tensors: bool = Field(
+        default=False,
+        description=(
+            "Issue the synchronous trainable-aware rollout-to-rollout broadcast "
+            "(broadcast_all_params=false) as one grouped NCCL call instead of one "
+            "call per tensor. The tensors and the trainable-only selection stay "
+            "the same. No effect when r2r_sync_pack_tensors packs the transfer."
+        ),
+    )
 
     prefetch_rollout: bool = Field(
         default=False,
@@ -1700,6 +1771,20 @@ class RolloutConfig(BaseModel):
             "non-trainable) instead of only the trainable subset.  Needed for "
             "models with frozen components (e.g. vision encoders) that must be "
             "synced across rollout replicas."
+        ),
+    )
+
+    failure_exit_timeout_s: Optional[float] = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Opt-in exit deadline for a disaggregated rollout process whose work "
+            "loop failed. When set, a daemon timer armed before teardown calls "
+            "os._exit(1) if the process has not exited this many seconds after "
+            "the failure, so a teardown step that blocks (engine shutdown, "
+            "packer close, distributed teardown) cannot keep a failed replica "
+            "alive. None (default) never forces an exit."
         ),
     )
 
@@ -2200,29 +2285,25 @@ class Config(BaseModel):
                 raise ValueError(
                     "Invalid config: GRPO with LoRA requires policy.parallelism.tp_size == 1."
                 )
-        if (
-            self.train.train_policy.type == "grpo"
-            and self.train.train_policy.allowed_outdated_steps + 1
-            < self.train.sync_weight_interval
-        ):
-            self.train.train_policy.allowed_outdated_steps = (
-                self.train.sync_weight_interval - 1
-            )
-            logger.warning(
-                f"allowed_outdated_steps is less than sync_weight_interval - 1, setting allowed_outdated_steps to {self.train.sync_weight_interval - 1}."
-            )
-            # Re-clamp max_inflight_steps against the (now-raised) allowed_outdated_steps
-            # so the hard throttle never fires before the soft throttle.
-            tp = self.train.train_policy
-            if tp.max_inflight_steps is not None:
-                min_allowed = tp.allowed_outdated_steps + 1
-                if tp.max_inflight_steps < min_allowed:
-                    logger.warning(
-                        f"max_inflight_steps ({tp.max_inflight_steps}) is below "
-                        f"allowed_outdated_steps + 1 ({min_allowed}) after "
-                        f"sync_weight_interval adjustment; raising to {min_allowed}."
-                    )
-                    tp.max_inflight_steps = min_allowed
+        if self.train.train_policy.type == "grpo":
+            limit = outdated_steps_limit(self.train.train_policy)
+            if limit is not None and limit + 1 < self.train.sync_weight_interval:
+                self.train.train_policy.allowed_outdated_steps = (
+                    self.train.sync_weight_interval - 1
+                )
+                logger.warning(
+                    f"allowed_outdated_steps is less than sync_weight_interval - 1, setting allowed_outdated_steps to {self.train.sync_weight_interval - 1}."
+                )
+            if (
+                limit is None
+                and self.train.train_policy.max_inflight_steps is None
+                and self.mode != "colocated"
+            ):
+                logger.warning(
+                    "allowed_outdated_steps = -1 (unbounded) and max_inflight_steps "
+                    "is unset: nothing bounds how many rollouts the controller "
+                    "dispatches ahead of training. Set max_inflight_steps."
+                )
 
         if self.train.train_policy.type == "grpo" and (
             self.train.train_policy.dispatch_on_trainer_ready

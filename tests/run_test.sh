@@ -137,6 +137,7 @@ run python -m pytest -q tests/test_colocated_first_checkpoint.py
 run python -m pytest -q tests/test_vla_optional_simulator.py
 run python -m pytest -q tests/test_cpu_model_import.py
 run python -m pytest -q tests/test_checkpoint_discovery.py
+run python -m pytest -q tests/test_checkpoint_retention_tiers.py
 run python -m pytest -q tests/test_checkpoint_commit_contract.py
 run python -m pytest -q tests/test_checkpoint_immutable_step.py
 run python -m pytest -q tests/test_resume_selection_contract.py
@@ -160,6 +161,7 @@ run python -m pytest -q tests/test_prepared_training_prefetch.py
 run python -m pytest -q tests/test_prefetch_completion_deadline.py
 run python -m pytest -q tests/test_training_payload_lifetime.py
 run python -m pytest -q tests/test_model_export_lifecycle.py
+run python -m pytest -q tests/test_export_file_permissions.py
 run python -m pytest -q tests/test_dispatch_collection_count.py
 run python -m pytest -q tests/test_trainer_payload_prefetch.py
 run python -m pytest -q tests/test_training_receive_lifecycle.py
@@ -179,6 +181,22 @@ else
     echo "SKIP: receive outcome canary requires two CUDA devices"
     SKIPPED+=("tests/receive_outcome_canary.py [requires two CUDA devices]")
 fi
+run python -m pytest -q tests/test_initial_weight_sync_check.py
+run python -m pytest -q tests/test_p2r_weight_version.py
+run python -m pytest -q tests/test_inflight_ceiling.py
+run python -m pytest -q tests/test_r2r_group_tensors.py
+run python -m pytest -q tests/test_p2r_auto_grouping.py
+run python -m pytest -q tests/test_p2r_round_schedule.py
+if python -c 'import torch; raise SystemExit(0 if torch.cuda.is_available() and torch.cuda.device_count() >= 4 else 1)'; then
+    run python tests/p2r_mixed_grouping_canary.py --case auto
+    run python tests/p2r_mixed_grouping_canary.py --case uneven
+else
+    echo "SKIP: P2R mixed grouping canary requires four CUDA devices"
+    SKIPPED+=("tests/p2r_mixed_grouping_canary.py [requires four CUDA devices]")
+fi
+run python -m pytest -q tests/test_rollout_unsynced_wait.py
+run python -m pytest -q tests/test_rollout_failure_exit.py
+run python -m pytest -q tests/test_application_hooks.py
 run torchrun --standalone --nproc-per-node=2 tests/trainer_batching_canary.py --cpu
 run python tests/test_apex.py
 run python tests/test_cosmos_hf_precision.py

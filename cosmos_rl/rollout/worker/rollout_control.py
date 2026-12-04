@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections
+import logging
 import os
+import sys
 import time
 import threading
 import uuid
@@ -34,7 +37,7 @@ from functools import partial
 from cosmos_rl.rollout import RolloutWorkerBase, State
 from cosmos_rl.utils.model_config import load_model_config
 from cosmos_rl.utils.parallelism import ParallelDims
-from cosmos_rl.policy.config import Config as CosmosConfig
+from cosmos_rl.policy.config import Config as CosmosConfig, outdated_steps_limit
 from cosmos_rl.utils.logging import logger
 from cosmos_rl.utils.constant import (
     COSMOS_REWARD_DISPATCHER_PAYLOAD_PER_TASK,
@@ -99,6 +102,7 @@ from cosmos_rl.rollout.worker.weight_sync import (
     AsyncR2RSyncMode,
     get_async_r2r_sync_mode,
     get_broadcast_all_params,
+    get_r2r_sync_group_tensors,
     ensure_wst,
     sync_buffer_to_live,
     process_wst_deferred_actions,
@@ -121,6 +125,62 @@ _TEARDOWN_DRAIN_TIMEOUT_S = float(os.getenv("COSMOS_TEARDOWN_DRAIN_TIMEOUT_S", "
 
 
 _LEGACY_PREFETCH_HOOK_WARNED = False
+
+
+def _p2r_recv_temporary_reason(
+    view: torch.Tensor, transfer_dtype: torch.dtype, device: torch.device
+) -> Optional[str]:
+    """Why a P2R receive into ``view`` needs a temporary, or None if it lands in place.
+
+    NCCL receives into contiguous memory on this device in ``transfer_dtype``.
+    Any other view receives into a temporary that is copied into it later.
+    """
+    if view.device != device:
+        return "on another device"
+    if not view.is_contiguous():
+        return "into non-contiguous views"
+    if view.dtype != transfer_dtype:
+        return f"into {view.dtype} (transfer_dtype is {transfer_dtype})"
+    return None
+
+
+def _arm_failure_exit_watchdog(timeout_s: float, replica_name: str) -> threading.Timer:
+    """Force ``os._exit(1)`` if the failed process is still alive after ``timeout_s``.
+
+    The timer is never cancelled: it bounds the rest of the process lifetime,
+    including distributed teardown after ``handle_shutdown``. As a daemon it does
+    not delay a normal exit.
+    """
+
+    def expire():
+        try:
+            logger.error(
+                "[Rollout] %s did not exit within %.1fs after a work failure; "
+                "forcing process exit",
+                replica_name,
+                timeout_s,
+            )
+        except Exception:
+            pass
+        # os._exit skips Python buffer flushes; flush handlers and stdio so
+        # redirected logs (e.g. under SLURM) keep the failure and exit lines.
+        for handler in list(logger.handlers) + list(logging.getLogger().handlers):
+            try:
+                handler.flush()
+            except Exception:
+                pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except Exception:
+                pass
+        os._exit(1)
+
+    timer = threading.Timer(timeout_s, expire)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 def _begin_shutdown_heartbeat_grace(worker):
@@ -925,6 +985,73 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                 f"[Rollout] Obtained {len(self.trainable_params)} trainable params after weight unsplit."
             )
 
+    def _p2r_recv_groups_per_round(self, trainable_only: bool = False) -> int:
+        """P2R receive groups per NCCL round, resolving the auto setting once per mode.
+
+        With ``train.p2r_sync_groups_per_round = -1`` this rank groups
+        ``constant.P2R_AUTO_GROUPS_PER_ROUND`` receives per round when every
+        receive for this transfer lands in place, and one otherwise. A receive
+        that needs a temporary (see ``_p2r_recv_temporary_reason``) holds it
+        until its round flushes, so a grouped round would hold one per receive.
+        Resolved separately for full and ``trainable_only`` transfers so frozen
+        parameters that need temporaries on bootstrap do not disable grouping
+        for subsequent trainable-only rounds. Only this rank's receives change
+        shape; the policy keeps its own setting.
+        """
+        configured = constant.get_p2r_nccl_group_size(self.config)
+        if configured != constant.P2R_SYNC_GROUPS_AUTO:
+            return configured
+        cache = getattr(self, "_p2r_auto_groups_per_round", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._p2r_auto_groups_per_round = cache
+        if trainable_only not in cache:
+            transfer_dtype = str2torch_dtype(self.config.train.transfer_dtype)
+            trainable = (
+                getattr(self, "trainable_params", None) if trainable_only else None
+            )
+            reasons = collections.Counter()
+            for insts_group in self.policy_to_rollout_recv_insts:
+                for param_insts in insts_group.param_instructions:
+                    if (
+                        trainable is not None
+                        and param_insts.param_name not in trainable
+                    ):
+                        continue
+                    target = self.weight_inplace_view_map[param_insts.param_name]
+                    if isinstance(target, torch.distributed.tensor.DTensor):
+                        target = target.to_local()
+                    for inst in param_insts.instructions:
+                        reason = _p2r_recv_temporary_reason(
+                            target.cosmos_slice(inst.slice_strategy),
+                            transfer_dtype,
+                            self.device,
+                        )
+                        if reason is not None:
+                            reasons[reason] += 1
+            scope = " (trainable_only)" if trainable_only else ""
+            if reasons:
+                resolved = 0
+                logger.info(
+                    "[Rollout] P2R%s receives one group per round: %s, so grouped "
+                    "receives would each hold a temporary until the round "
+                    "completes.",
+                    scope,
+                    ", ".join(
+                        f"{count} receives {reason}"
+                        for reason, count in sorted(reasons.items())
+                    ),
+                )
+            else:
+                resolved = constant.P2R_AUTO_GROUPS_PER_ROUND
+                logger.info(
+                    "[Rollout] P2R%s receives %d groups per round.",
+                    scope,
+                    resolved,
+                )
+            cache[trainable_only] = resolved
+        return cache[trainable_only]
+
     def recv_weight_shard(
         self,
         global_rank_of_rollout: int,
@@ -973,9 +1100,10 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
             # In case cpu part keeps inserting too many temp tensors without sync.
             # We synchronize and clear the queue to prevent memory issues.
             if (
-                not underlying_tensor_view.is_contiguous()
-                or underlying_tensor_view.dtype != target_dtype
-                or underlying_tensor_view.device != self.device
+                _p2r_recv_temporary_reason(
+                    underlying_tensor_view, target_dtype, self.device
+                )
+                is not None
             ):
                 if (
                     self.temp_recv_tensor_queue.qsize()
@@ -1668,7 +1796,9 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
             transferred_params_cnt = 0
             skipped_groups_cnt = 0
             transferred_groups_cnt = 0
-            p2r_group_size = constant.get_p2r_nccl_group_size(self.config)
+            p2r_group_size = self._p2r_recv_groups_per_round(
+                trainable_only=command.trainable_only
+            )
 
             for sync_round in iter_p2r_sync_rounds(
                 self.policy_to_rollout_recv_insts,
@@ -1745,6 +1875,18 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
             # Buffered P2R writes are not live-model readiness. The WST first
             # proves device completion and then publishes its R2R readiness.
             if not getattr(self, "_buffer_writing", False):
+                # Version the live weights before they admit generation. The
+                # controller stamps every P2R, the bootstrap one with the
+                # resumed step. A P2R sent on a rollout registration after the
+                # cohort completed has no R2R, so the R2R cannot be the only
+                # source of the version.
+                if command.weight_step is not None:
+                    assert command.weight_step >= self.current_weight_version, (
+                        f"P2R weight_step {command.weight_step} precedes "
+                        f"current_weight_version {self.current_weight_version}"
+                    )
+                    self.current_weight_version = command.weight_step
+                    self.rollout.on_weights_applied(command.weight_step)
                 self.state.set_weight_synced()
         if not command.trainable_only:
             self.non_trainable_params_received = True
@@ -1782,6 +1924,54 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
 
         with self._paused_async_live_weights():
             self._execute_rollout_broadcast(broadcast_command)
+
+    def r2r_transfer_tensors(
+        self, trainable_only: bool
+    ) -> List[Tuple[str, torch.Tensor]]:
+        """Name and served tensor of each parameter a trainable-aware R2R carries.
+
+        This is the selection of the ``broadcast_all_params=false`` path, in
+        broadcast order: every entry of ``model_param_map``, or only the
+        trainable ones when the command is ``trainable_only``. Every replica in
+        the collective must make the same selection, so it depends only on the
+        command and on state the controller gives every replica alike.
+        """
+        self.prepare_trainable_params()
+        return [
+            (name, tensor)
+            for name, tensor in self.rollout.model_param_map(self.weight_mapper).items()
+            if not trainable_only or name in self.trainable_params
+        ]
+
+    def broadcast_r2r_tensors(
+        self,
+        broadcast_command: RolloutToRolloutBroadcastCommand,
+        named_tensors: List[Tuple[str, torch.Tensor]],
+        src_rank: int,
+    ) -> Tuple[int, int]:
+        """Broadcast the trainable-aware R2R selection on the inference stream.
+
+        ``named_tensors`` is ``r2r_transfer_tensors``' selection, in broadcast
+        order. ``rollout.r2r_sync_group_tensors`` puts the per-tensor broadcasts
+        in one NCCL group. Copies back into non-contiguous parameters run after
+        the group closes, once the receives hold their data.
+
+        The command and the names are unused here. They are passed so that an
+        override which applies the weights differently, for example by
+        receiving into staging buffers while inference continues, can see the
+        round it serves and key its buffers by parameter.
+
+        Returns:
+            The number of tensors and the number of bytes broadcast.
+        """
+        return do_nccl_broadcast_tensors(
+            self,
+            [tensor for _, tensor in named_tensors],
+            src_rank,
+            self.global_commnicator_idex,
+            self.inference_stream,
+            group_unpacked=get_r2r_sync_group_tensors(self),
+        )
 
     def _execute_rollout_broadcast(self, broadcast_command):
         src_replica_name = broadcast_command.src_replica_name
@@ -1823,8 +2013,6 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     bytes_broadcast / (1024 * 1024),
                     elapsed,
                 )
-                if not self.state.weight_synced():
-                    self.state.set_weight_synced()
                 # This path transferred the full state regardless of the
                 # command's trainable-only optimization hint.
                 self.non_trainable_params_received = True
@@ -1841,8 +2029,6 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     raise RuntimeError(
                         "Trainable-only R2R requires previously received full weights"
                     )
-                self.prepare_trainable_params()
-                skipped_params_cnt = 0
                 logger.info(
                     "[Rollout] Starting broadcasting of parameters to all replicas."
                 )
@@ -1860,36 +2046,20 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     "[Rollout] The vaild dst replicas num should match the replicas num that this worker holds."
                 )
 
-                transfer_tensors = []
-                for name, parameter in self.rollout.model_param_map(
-                    self.weight_mapper
-                ).items():
-                    if name not in self.trainable_params and trainable_only:
-                        logger.debug(
-                            f"[Rollout] Skip {name} in R2R due to non trainable."
-                        )
-                        skipped_params_cnt += 1
-                        continue
-                    transfer_tensors.append(parameter)
-
                 src_rank = self.replica_name_to_rank[src_replica_name]
-                transferred_params_cnt, _ = do_nccl_broadcast_tensors(
-                    self,
-                    transfer_tensors,
+                transferred_params_cnt, _ = self.broadcast_r2r_tensors(
+                    broadcast_command,
+                    self.r2r_transfer_tensors(trainable_only),
                     src_rank,
-                    self.global_commnicator_idex,
-                    self.inference_stream,
-                    group_unpacked=False,
                 )
 
                 if not self.state.weight_synced():
                     assert not trainable_only, (
                         "[Rollout] Trainable only must be set to False for the first broadcast."
                     )
-                    self.state.set_weight_synced()
 
                 logger.info(
-                    f"[Rollout] Finished broadcasting of parameters to all replicas. While {skipped_params_cnt} unsplitted non-trainable params skipped and {transferred_params_cnt} unsplitted params transferred."
+                    f"[Rollout] Finished broadcasting of parameters to all replicas. {transferred_params_cnt} unsplitted params transferred (trainable_only={trainable_only})."
                 )
                 if not trainable_only:
                     self.non_trainable_params_received = True
@@ -1922,6 +2092,10 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
                     f"current_step: {current_step} must be greater than or equal to self.current_weight_version: {self.current_weight_version}"
                 )
                 self.current_weight_version = current_step
+                # Run inside _paused_async_live_weights and before set_weight_synced
+                # so generation cannot observe the new weights ahead of the hook
+                # and hook errors fail the weight sync cleanly.
+                self.rollout.on_weights_applied(current_step)
             else:
                 current_step = self.current_weight_version
 
@@ -2684,6 +2858,11 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
 
             if not self.state.weight_synced():
                 self._mainloop_branch_counts["weight_unsynced"] += 1
+                # Until the first weights land this loop does nothing but poll.
+                # Polling without a pause holds the GIL, which starves every
+                # other thread in the process, among them the command thread
+                # that receives those weights and may build the engine first.
+                self.shutdown_signal.wait(constant.COSMOS_ROLLOUT_CMD_WAIT_INTERVAL)
                 continue
 
             _, is_validation, _, _ = self.report_rollouts()
@@ -2784,9 +2963,13 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
 
                 batch_version = required_weight_version(self._prompt_queue.queue[0])
                 allowed = self.config.train.train_policy.allowed_outdated_steps
-                ceiling = self.current_weight_version + allowed
+                limit = outdated_steps_limit(self.config.train.train_policy)
+                # None: allowed_outdated_steps = -1, any weight version is valid.
+                ceiling = None if limit is None else self.current_weight_version + limit
                 is_valid_prompt_for_current_weight_version = (
-                    local_actor_weights(self.config) or batch_version <= ceiling
+                    local_actor_weights(self.config)
+                    or ceiling is None
+                    or batch_version <= ceiling
                 )
 
                 if not is_valid_prompt_for_current_weight_version:
@@ -3363,11 +3546,11 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
         # Check if the prompt is valid for the current weight version
         if not is_validation and not self._prompt_queue.empty():
             batch_version = required_weight_version(self._prompt_queue.queue[0])
+            limit = outdated_steps_limit(self.config.train.train_policy)
             is_valid_prompt_for_current_weight_version = (
                 local_actor_weights(self.config)
-                or batch_version
-                <= self.current_weight_version
-                + self.config.train.train_policy.allowed_outdated_steps
+                or limit is None
+                or batch_version <= self.current_weight_version + limit
             )
             if not is_valid_prompt_for_current_weight_version:
                 return 0, False
@@ -3789,6 +3972,17 @@ class DisaggregatedRolloutControlWorker(RolloutWorkerBase):
         try:
             self._work_impl()
         except BaseException:
+            # The caller prints the failure only after teardown returns. Log it
+            # first so a teardown that blocks cannot hide the root cause.
+            logger.exception(
+                "[Rollout] %s work() failed; running teardown before re-raising",
+                self.replica_name,
+            )
+            exit_timeout_s = getattr(
+                getattr(self.config, "rollout", None), "failure_exit_timeout_s", None
+            )
+            if exit_timeout_s is not None:
+                _arm_failure_exit_watchdog(exit_timeout_s, self.replica_name)
             try:
                 self.handle_shutdown()
             except BaseException:

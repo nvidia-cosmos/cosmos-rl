@@ -131,22 +131,32 @@ COSMOS_P2R_READY_TIMEOUT_S = float(os.environ.get("COSMOS_P2R_READY_TIMEOUT_S", 
 if not 0 < COSMOS_P2R_READY_TIMEOUT_S < float("inf"):
     raise ValueError("COSMOS_P2R_READY_TIMEOUT_S must be finite and positive")
 COSMOS_P2R_NCCL_GROUP_SIZE = int(os.environ.get("COSMOS_P2R_NCCL_GROUP_SIZE", "0"))
+# ``train.p2r_sync_groups_per_round`` value that lets the rollout choose: it
+# groups ``P2R_AUTO_GROUPS_PER_ROUND`` receives per round when none of them
+# needs a staging temporary, and one otherwise. Every other reader treats it as
+# ungrouped.
+P2R_SYNC_GROUPS_AUTO = -1
+P2R_AUTO_GROUPS_PER_ROUND = 64
 
 
 def get_p2r_nccl_group_size(config) -> int:
-    """Resolve P2R groups per NCCL round, preserving the legacy env override."""
+    """Resolve P2R groups per NCCL round, preserving the legacy env override.
+
+    Returns ``P2R_SYNC_GROUPS_AUTO`` unresolved; a caller that does not resolve
+    it groups nothing, as for zero.
+    """
     raw_override = os.environ.get("COSMOS_P2R_NCCL_GROUP_SIZE")
     if raw_override is not None:
         try:
             value = int(raw_override)
         except ValueError as exc:
             raise ValueError(
-                "COSMOS_P2R_NCCL_GROUP_SIZE must be a non-negative integer"
+                "COSMOS_P2R_NCCL_GROUP_SIZE must be a non-negative integer or -1"
             ) from exc
     else:
         value = getattr(getattr(config, "train", None), "p2r_sync_groups_per_round", 0)
-    if value < 0:
-        raise ValueError("P2R NCCL groups per round must be non-negative")
+    if value < 0 and value != P2R_SYNC_GROUPS_AUTO:
+        raise ValueError("P2R NCCL groups per round must be non-negative or -1")
     return value
 
 

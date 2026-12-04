@@ -214,6 +214,7 @@ def test_controller_requested_final_round_ignores_periodic_frequency(
         _buffer_writing=False,
         _buffer_adopt_event=None,
         _paused_async_live_weights=nullcontext,
+        rollout=SimpleNamespace(on_weights_applied=Mock()),
         config=SimpleNamespace(
             validation=SimpleNamespace(enable=True, val_before_train=False, freq=10),
             rollout=SimpleNamespace(

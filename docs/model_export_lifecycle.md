@@ -27,6 +27,12 @@ of the final path. These siblings are retained for inspection/recovery, not
 silently deleted. Concurrent writers to the same destination are unsupported.
 Remote uploads occur after local publication and are not transactional with it.
 
+Exported safetensors files get ordinary file permissions: a new file gets the
+mode a normal create would give it (umask and default ACL), and a replaced file
+keeps its previous mode. safetensors >= 0.8 writes through a private temporary
+file, which would otherwise leave every shard mode 0600 and unreadable to other
+members of the output directory's group.
+
 SFT epoch-based checkpoint cadence counts a full rank-local loader epoch, with
 no second DP division. Mid-epoch resume does not shorten that cadence; explicit
 step-based frequency is unchanged.
@@ -34,7 +40,7 @@ step-based frequency is unchanged.
 Portable validation:
 
 ```sh
-python -m pytest tests/test_model_export_lifecycle.py tests/test_resume_data_index.py
+python -m pytest tests/test_model_export_lifecycle.py tests/test_export_file_permissions.py tests/test_resume_data_index.py
 torchrun --standalone --nproc-per-node=2 tests/model_export_canary.py --device cuda --case healthy --output /tmp/export-healthy
 torchrun --standalone --nproc-per-node=2 tests/model_export_canary.py --device cuda --case shard-failure --output /tmp/export-failure
 ```
