@@ -804,3 +804,28 @@ def test_rollout_result_normalization_preserves_masks_and_legacy_outputs():
     assert normalized[0].completion_trainable == [True, False]
     assert normalized[1].completions == ["legacy-0", "legacy-1"]
     assert normalized[1].completion_trainable is None
+
+
+def test_admission_metrics_bound_new_keys_but_preserve_existing_counters(monkeypatch):
+    from cosmos_rl.dispatcher import status
+
+    manager = object.__new__(PolicyStatusManager)
+    manager.completion_admission_records = {}
+    manager._applied_completion_admission_report_ids = {}
+    monkeypatch.setattr(status, "_MAX_ADMISSION_KEYS_PER_STEP", 2)
+    prefix = "rollout/completion_admission_"
+    total = prefix + "group_count"
+    dynamic = prefix + "excluded_reward_score_sum"
+    excess = prefix + "extra_count"
+
+    def report(step, report_id, metrics):
+        return manager.update_completion_admission_statistics(
+            metrics, source_replica="worker", report_id=report_id, training_step=step
+        )
+
+    assert report(1, "a", {prefix + "x" * 200: 1, total: 1, dynamic: -0.25})
+    assert report(1, "b", {excess: 1, total: 2, dynamic: 0.5})
+    assert not report(1, "b", {total: 5})
+    assert report(2, "c", {excess: 4})
+    assert manager._take_completion_admission_statistics(1) == {total: 3, dynamic: 0.25}
+    assert manager._take_completion_admission_statistics(2) == {excess: 4}
