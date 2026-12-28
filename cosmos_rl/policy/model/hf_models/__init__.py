@@ -389,9 +389,13 @@ class HFModel(BaseModel):
     @property
     def uses_tied_embeddings(self) -> bool:
         # TorchScript deliberately clones the output weight.
-        return bool(
-            getattr(self.text_config, "tie_word_embeddings", False)
-        ) and not getattr(self.hf_config, "torchscript", False)
+        if getattr(self.hf_config, "torchscript", False):
+            return False
+        # Composite models can override the text model's default at the top level.
+        declared = getattr(self.hf_config, "tie_word_embeddings", None)
+        if declared is None:
+            declared = getattr(self.text_config, "tie_word_embeddings", False)
+        return bool(declared)
 
     def apply_freeze_pattern(self, freeze_pattern: List[str]) -> dict:
         if self.uses_tied_embeddings and freeze_pattern:
@@ -873,6 +877,15 @@ class HFModel(BaseModel):
                 )
                 need_dequantization = True
             hf_config.quantization_config["dequantize"] = need_dequantization
+
+        # Some composite models initialize the head from the nested text config.
+        # Match the checkpoint's top-level declaration before constructing either weight.
+        if is_vlm and getattr(hf_config, "tie_word_embeddings", None) is not None:
+            text = getattr(hf_config, "text_config", None) or getattr(
+                hf_config, "llm_config", None
+            )
+            if text is not None and hasattr(text, "tie_word_embeddings"):
+                text.tie_word_embeddings = hf_config.tie_word_embeddings
 
         pre_hf_models_patch(hf_config)
 

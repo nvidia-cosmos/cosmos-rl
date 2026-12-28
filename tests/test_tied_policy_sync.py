@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -30,24 +30,14 @@ from cosmos_rl.policy.config import LoraConfig
 from cosmos_rl.policy.lora.plugin import LoraInjectedLinear, inject_lora_adapters
 from cosmos_rl.policy.model.base import ModelRegistry
 from cosmos_rl.policy.model.hf_models import HFModel
-from cosmos_rl.policy.model.hf_models.parallelize import apply_fsdp
+from cosmos_rl.policy.model.hf_models.parallelize import (
+    apply_fsdp,
+    apply_tp,
+    parallelize,
+)
 
 
-def _check_parity(tie_word_embeddings):
-    torch.manual_seed(17)
-    dtype = torch.bfloat16
-    config = Qwen2Config(
-        vocab_size=128,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        tie_word_embeddings=tie_word_embeddings,
-        use_cache=False,
-    )
-    config._attn_implementation = "eager"
-    rollout = Qwen2ForCausalLM(config).to(dtype).eval()
+def _build_policy(config, **overrides):
     with tempfile.TemporaryDirectory() as path:
         config.save_pretrained(path)
         args = SimpleNamespace(
@@ -66,12 +56,32 @@ def _check_parity(tie_word_embeddings):
                 enable_liger_kernel=False,
             ),
         )
+        for key, value in overrides.items():
+            setattr(args.policy, key, value)
         # Override only the GPU attention selection for the offline CPU test.
         with patch(
             "cosmos_rl.policy.model.hf_models.pre_hf_models_patch",
             side_effect=lambda cfg: setattr(cfg, "_attn_implementation", "eager"),
         ):
-            policy = ModelRegistry.build_hf_model(args)
+            return ModelRegistry.build_hf_model(args), args
+
+
+def _check_parity(tie_word_embeddings):
+    torch.manual_seed(17)
+    dtype = torch.bfloat16
+    config = Qwen2Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=tie_word_embeddings,
+        use_cache=False,
+    )
+    config._attn_implementation = "eager"
+    rollout = Qwen2ForCausalLM(config).to(dtype).eval()
+    policy, args = _build_policy(config)
     model = policy.model
     model.set_attn_implementation("eager")
 
@@ -124,6 +134,16 @@ def _worker(rank, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     try:
+        tp_mesh = init_device_mesh(
+            "cpu", (dist.get_world_size(),), mesh_dim_names=("tp",)
+        )
+        tp_policy = _tiny_policy()
+        apply_tp(tp_policy, tp_mesh, False, False)
+        assert (
+            tp_policy.model.get_input_embeddings().weight
+            is tp_policy.model.lm_head.weight
+        )
+        assert tp_policy.model.lm_head.weight.to_local().shape == (16, 16)
         for tied in (True, False):
             _check_parity(tied)
     finally:
@@ -149,6 +169,102 @@ def _tiny_policy(*, tied=True, separate=False):
 
 
 class TestEmbeddingConfiguration(unittest.TestCase):
+    def test_trainability_is_applied_after_meta_tie_restoration(self):
+        for key in ("lm_head", "embed_tokens"):
+            with self.subTest(key=key):
+                policy, _ = _build_policy(
+                    _tiny_policy().hf_config, trainable_pattern=[key]
+                )
+                embedding = policy.model.get_input_embeddings().weight
+                self.assertIs(embedding, policy.model.lm_head.weight)
+                self.assertTrue(embedding.requires_grad)
+                self.assertFalse(
+                    policy.model.model.layers[0].self_attn.q_proj.weight.requires_grad
+                )
+
+        policy, _ = _build_policy(
+            _tiny_policy().hf_config,
+            lora=LoraConfig(
+                target_modules=["q_proj"], modules_to_save=["embed_tokens"], r=2
+            ),
+        )
+        self.assertTrue(policy.model.lm_head.weight.requires_grad)
+        self.assertIs(
+            policy.model.lm_head.weight, policy.model.get_input_embeddings().weight
+        )
+        self.assertTrue(
+            policy.model.model.layers[0].self_attn.q_proj.lora_A.weight.is_meta
+        )
+        policy.apply_trainable({"lm_head.weight": False})
+        self.assertFalse(policy.model.get_input_embeddings().weight.requires_grad)
+
+    def test_composite_config_uses_top_level_embedding_contract(self):
+        from transformers import LlavaConfig, LlavaForConditionalGeneration
+
+        for tied in (False, True):
+            config = LlavaConfig(
+                tie_word_embeddings=tied,
+                text_config=dict(
+                    model_type="llama",
+                    vocab_size=32,
+                    hidden_size=16,
+                    intermediate_size=32,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    tie_word_embeddings=not tied,
+                ),
+                vision_config=dict(
+                    model_type="clip_vision_model",
+                    hidden_size=16,
+                    intermediate_size=32,
+                    num_attention_heads=2,
+                    num_hidden_layers=1,
+                    image_size=16,
+                    patch_size=8,
+                ),
+            )
+            config._attn_implementation = "eager"
+            with (
+                patch("cosmos_rl.policy.model.hf_models.pre_hf_models_patch"),
+                patch(
+                    "cosmos_rl.policy.model.hf_models.load_model_class_by_config",
+                    return_value=LlavaForConditionalGeneration,
+                ),
+            ):
+                policy = HFModel.from_model_args(config)
+            self.assertEqual(policy.text_config.tie_word_embeddings, tied)
+            self.assertEqual(policy.restore_tied_embeddings(), tied)
+            self.assertEqual(
+                policy.model.get_input_embeddings().weight
+                is policy.model.get_output_embeddings().weight,
+                tied,
+            )
+
+    def test_ddp_registration_sees_the_shared_parameter(self):
+        policy = _tiny_policy(separate=True)
+        dims = SimpleNamespace(
+            mesh=SimpleNamespace(ndim=1),
+            pp_coord=(0, 1),
+            cp_enabled=False,
+            tp_enabled=False,
+            dp_shard_enabled=False,
+            dp_replicate_enabled=True,
+        )
+
+        def check(model, *args, **kwargs):
+            self.assertIs(
+                model.model.get_input_embeddings().weight, model.model.lm_head.weight
+            )
+
+        with patch(
+            "cosmos_rl.policy.model.hf_models.parallelize.apply_ddp", side_effect=check
+        ) as wrap:
+            parallelize(
+                policy, dims, SimpleNamespace(train=SimpleNamespace(compile=False))
+            )
+        wrap.assert_called_once()
+
     def test_tied_output_adapter_is_rejected_before_injection(self):
         for separate in (False, True):
             with self.subTest(separate=separate):

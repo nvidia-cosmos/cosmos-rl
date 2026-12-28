@@ -298,7 +298,7 @@ class BaseModel(torch.nn.Module, ABC):
             raise TypeError("trainable_map must be a mapping[str, bool]")
 
         # Build lookup tables
-        param_map = dict(self.named_parameters())
+        param_map = dict(self.named_parameters(remove_duplicate=False))
         module_map = dict(self.named_modules())
         module_map.pop("", None)  # drop root entry to avoid confusion
 
@@ -391,9 +391,10 @@ class BaseModel(torch.nn.Module, ABC):
         total_params = 0
         trainable_params = 0
 
-        for param_name, param in self.named_parameters():
-            total_params += param.numel()
-            param.requires_grad = False  # Default to frozen
+        # A shared parameter is trainable if any registered name matches.
+        for param in self.parameters():
+            param.requires_grad = False
+        for param_name, param in self.named_parameters(remove_duplicate=False):
             for pattern_str, pattern_re in compiled_patterns:
                 if pattern_re.search(param_name):
                     param.requires_grad = True
@@ -403,6 +404,8 @@ class BaseModel(torch.nn.Module, ABC):
                     )
                     break
 
+        for param in self.parameters():
+            total_params += param.numel()
             if param.requires_grad:
                 trainable_params += param.numel()
 
@@ -675,6 +678,9 @@ class ModelRegistry:
                 max_position_embeddings=config.policy.model_max_length,
             )
 
+            if model_type == COSMOS_HF_MODEL_TYPES:
+                # Accelerate intercepts parameter registration inside the meta context.
+                return model
             return _apply_model_post_processing(model, config)
 
         def _get_init_context_for_model_build(hf_config):
@@ -732,6 +738,9 @@ class ModelRegistry:
             # Accelerate's meta registration can replace a tied Parameter with
             # a new one. Restore the model's sharing contract outside the context.
             model.restore_tied_embeddings()
+            # Select trainability and inject adapters on the actual shared parameters.
+            with util.cosmos_default_dtype(cosmos_default_dtype):
+                model = _apply_model_post_processing(model, config)
         return model
 
     @classmethod
