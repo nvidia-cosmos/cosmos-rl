@@ -241,3 +241,57 @@ def test_client_deadline_and_controller_failure_are_not_native_timeouts(monkeypa
     )
     with pytest.raises(RuntimeError, match="peer stopped"):
         client.wait_p2r_ready(payload)
+
+
+def test_readiness_rejects_excessive_ttl_without_reserving_capacity(monkeypatch):
+    from cosmos_rl.dispatcher import transfer_readiness
+
+    monkeypatch.setattr(transfer_readiness, "COSMOS_P2R_READY_TIMEOUT_S", 10)
+    registry = TransferReadiness(clock=lambda: 90, capacity=1)
+    assert registry.arrive(declaration(expires_at=101))["state"] == "failed"
+    assert registry.arrive(declaration(operation_id="valid"))["state"] == "waiting"
+    with pytest.raises(ValueError):
+        declaration(uid=[0] * 129)
+
+
+def test_readiness_prunes_by_deadline_without_extending_retries():
+    now = [0]
+    registry = TransferReadiness(clock=lambda: now[0], capacity=2)
+    first = declaration()
+    short = declaration(operation_id="short", expires_at=10)
+    assert registry.arrive(first)["state"] == "waiting"
+    for _ in range(10):
+        assert registry.arrive(short)["state"] == "waiting"
+    assert len(registry._deadlines) == 2
+    now[0] = 10
+    assert registry.arrive(declaration(operation_id="next"))["state"] == "waiting"
+    assert registry.arrive(short)["state"] == "failed"
+    assert registry.arrive(declaration(side="receiver", uid=None))["state"] == "ready"
+
+
+def test_poller_caps_its_budget_even_when_an_endpoint_keeps_waiting(monkeypatch):
+    from cosmos_rl.dispatcher.api import client as client_module
+
+    client = APIClient(Role.POLICY, ["localhost"], 12345)
+    now = [0.0]
+
+    def sleep(duration):
+        now[0] += duration
+
+    monkeypatch.setattr(client_module.constant, "COSMOS_P2R_READY_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(
+        client_module,
+        "time",
+        SimpleNamespace(time=lambda: 0, monotonic=lambda: now[0], sleep=sleep),
+    )
+    monkeypatch.setattr(
+        "requests.post",
+        lambda *args, **kwargs: SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: {"state": "waiting"},
+        ),
+    )
+    with pytest.raises(TimeoutError, match="readiness expired"):
+        client.wait_p2r_ready(declaration(expires_at=100).model_dump())
+    assert now[0] == pytest.approx(0.25)
