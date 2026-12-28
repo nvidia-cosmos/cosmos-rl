@@ -14,13 +14,16 @@
 # limitations under the License.
 
 import os
+import re
 import argparse
 import signal
 import socket
 import time
+from urllib.parse import parse_qsl, urlsplit
 import uvicorn
 import toml
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
 from contextlib import asynccontextmanager
 from torch.utils.data import Dataset
 import asyncio
@@ -520,12 +523,70 @@ async def get_status():
     }
 
 
+# Match whole names or credential suffixes. Do not strip training settings
+# such as balance_dp_token, max_tokens, or tokenizer configuration.
+_CREDENTIAL_SUFFIXES = (
+    "_password",
+    "_passwd",
+    "_credentials",
+    "_secret",
+    "_secret_key",
+    "_private_key",
+    "_api_key",
+    "_access_key",
+    "_access_key_id",
+    "_access_token",
+    "_api_token",
+    "_auth_token",
+    "_refresh_token",
+    "_session_token",
+    "_bearer_token",
+    "_hf_token",
+    "_signature",
+    "_authorization",
+    "_cookie",
+)
+
+
+def _credential_key(key: str) -> bool:
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).replace("-", "_").casefold()
+    return name in {"token", "apikey", "accesstoken", "secretkey", "sig"} or (
+        "_" + name
+    ).endswith(_CREDENTIAL_SUFFIXES)
+
+
+def _credential_url(value) -> bool:
+    if not isinstance(value, str) or "://" not in value:
+        return False
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return True
+    return url.username is not None or any(
+        _credential_key(key) for key, _ in parse_qsl(url.query, keep_blank_values=True)
+    )
+
+
+def _worker_metadata(value):
+    """Filter the serialized response without changing the live controller config."""
+    if isinstance(value, dict):
+        return {
+            key: _worker_metadata(item)
+            for key, item in value.items()
+            if not _credential_key(str(key)) and not _credential_url(item)
+        }
+    if isinstance(value, list):
+        return [
+            None if _credential_url(item) else _worker_metadata(item) for item in value
+        ]
+    return value
+
+
 @app.get(COSMOS_API_META_SUFFIX)
 async def meta():
-    meta = {
-        "config": controller.config,
-    }
-    return meta
+    # Workers need the model configuration, Redis port and execution fence.
+    # Secrets must be supplied separately in the worker environment.
+    return {"config": _worker_metadata(jsonable_encoder(controller.config))}
 
 
 @app.post(COSMOS_API_COLOCATED_PREPARATION_SUFFIX)
