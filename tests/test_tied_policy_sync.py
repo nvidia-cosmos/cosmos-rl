@@ -26,7 +26,10 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
+from cosmos_rl.policy.config import LoraConfig
+from cosmos_rl.policy.lora.plugin import LoraInjectedLinear, inject_lora_adapters
 from cosmos_rl.policy.model.base import ModelRegistry
+from cosmos_rl.policy.model.hf_models import HFModel
 from cosmos_rl.policy.model.hf_models.parallelize import apply_fsdp
 
 
@@ -125,6 +128,73 @@ def _worker(rank, rendezvous):
             _check_parity(tied)
     finally:
         dist.destroy_process_group()
+
+
+def _tiny_policy(*, tied=True, separate=False):
+    config = Qwen2Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        tie_word_embeddings=tied,
+    )
+    config._attn_implementation = "eager"
+    model = Qwen2ForCausalLM(config)
+    if separate:
+        # Model the separate registrations left by meta initialization.
+        model.lm_head.weight = torch.nn.Parameter(model.lm_head.weight.detach().clone())
+    return HFModel(config, model, type(model))
+
+
+class TestEmbeddingConfiguration(unittest.TestCase):
+    def test_tied_output_adapter_is_rejected_before_injection(self):
+        for separate in (False, True):
+            with self.subTest(separate=separate):
+                policy = _tiny_policy(separate=separate)
+                config = LoraConfig(target_modules=["q_proj", "lm_head"], r=2)
+                with self.assertRaisesRegex(ValueError, "lm_head"):
+                    inject_lora_adapters(policy, config)
+                self.assertFalse(
+                    any("lora_" in n for n, _ in policy.named_parameters())
+                )
+
+    def test_output_head_without_tying_and_all_linear_are_supported(self):
+        untied, replaced = inject_lora_adapters(
+            _tiny_policy(tied=False), LoraConfig(target_modules=["lm_head"], r=2)
+        )
+        self.assertIn("lm_head", replaced)
+        self.assertIsInstance(untied.model.get_output_embeddings(), LoraInjectedLinear)
+        tied, replaced = inject_lora_adapters(
+            _tiny_policy(), LoraConfig(target_modules="all-linear", r=2)
+        )
+        self.assertNotIn("lm_head", replaced)
+        self.assertTrue(any(name.endswith("q_proj") for name in replaced))
+        self.assertIsInstance(
+            tied.model.model.layers[0].self_attn.q_proj, LoraInjectedLinear
+        )
+
+    def test_single_projection_name_does_not_target_the_head(self):
+        _, replaced = inject_lora_adapters(
+            _tiny_policy(), LoraConfig(target_modules=["q_proj"], r=2)
+        )
+        self.assertEqual(replaced, ["model.layers.0.self_attn.q_proj"])
+
+    def test_one_sided_freeze_is_rejected_for_both_initialization_layouts(self):
+        for separate in (False, True):
+            for name in ("lm_head", "embed_tokens"):
+                with self.subTest(separate=separate, name=name):
+                    policy = _tiny_policy(separate=separate)
+                    with self.assertRaisesRegex(ValueError, "freeze_pattern"):
+                        policy.apply_freeze_pattern([name])
+            policy = _tiny_policy(separate=separate)
+            policy.apply_freeze_pattern(["lm_head", "embed_tokens"])
+            policy.restore_tied_embeddings()
+            self.assertFalse(policy.model.get_input_embeddings().weight.requires_grad)
+            self.assertIs(
+                policy.model.get_input_embeddings().weight, policy.model.lm_head.weight
+            )
 
 
 class TestTiedPolicySync(unittest.TestCase):

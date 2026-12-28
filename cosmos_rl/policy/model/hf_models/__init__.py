@@ -386,12 +386,38 @@ class HFModel(BaseModel):
     def delay_cp_slice_inputs(self):
         return self.is_vlm
 
+    @property
+    def uses_tied_embeddings(self) -> bool:
+        # TorchScript deliberately clones the output weight.
+        return bool(
+            getattr(self.text_config, "tie_word_embeddings", False)
+        ) and not getattr(self.hf_config, "torchscript", False)
+
+    def apply_freeze_pattern(self, freeze_pattern: List[str]) -> dict:
+        if self.uses_tied_embeddings and freeze_pattern:
+            # Inspect module paths because named_parameters() hides tied aliases.
+            inputs = self.model.get_input_embeddings()
+            output = self.model.get_output_embeddings()
+            if inputs is not None and output is not None:
+                names = [
+                    f"{name}.weight"
+                    for name, module in self.named_modules()
+                    if module is inputs or module is output
+                ]
+                matches = [
+                    any(p and re.search(p, name) for p in freeze_pattern)
+                    for name in names
+                ]
+                if any(matches) and not all(matches):
+                    raise ValueError(
+                        f"freeze_pattern must match both tied embedding weights or neither: {names}"
+                    )
+        return super().apply_freeze_pattern(freeze_pattern)
+
     def restore_tied_embeddings(self) -> bool:
         """Restore a declared HF input/output weight tie before optimization."""
-        if not getattr(self.text_config, "tie_word_embeddings", False):
+        if not self.uses_tied_embeddings:
             return False
-        if getattr(self.hf_config, "torchscript", False):
-            return False  # Transformers deliberately clones weights for TorchScript.
         output = self.model.get_output_embeddings()
         inputs = self.model.get_input_embeddings()
         if output is None or inputs is None:
