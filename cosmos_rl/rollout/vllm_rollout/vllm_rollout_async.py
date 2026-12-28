@@ -26,6 +26,7 @@ from cosmos_rl.dispatcher.data import RLPayload
 from cosmos_rl.rollout.schema import RolloutResult
 from cosmos_rl.rollout.vllm_rollout.vllm_rollout import vLLMRollout
 from cosmos_rl.rollout.rollout_base import RolloutRegistry
+from cosmos_rl.utils.weight_sync import rollout_sync_state_dict
 from cosmos_rl.utils.ipc import (
     ModuleLike,
     named_tensors_to_serialize,
@@ -57,7 +58,8 @@ class VLLMColocateWorkerExtension:
             Dict[param_name, (ipc_handle, shape, dtype, device_id)]
         """
 
-        state_dict = self._get_model().state_dict()
+        # Drop tied aliases before IPC, which does not preserve Parameter identity.
+        state_dict = rollout_sync_state_dict(self._get_model())
         # we also mark whether the weight tensor is also a parameter.
         param_keys = [name for name, _ in self._get_model().named_parameters()]
 

@@ -91,51 +91,38 @@ class BaseModel(torch.nn.Module, ABC):
         """
         return local_view
 
+    def _named_sync_parameters(self):
+        """Yield the parameters the rollout receives and whether they can change."""
+        # The policy merges LoRA into the projection before P2R. Identify the
+        # factors by object, since wrappers can expose different name prefixes.
+        factors = set()
+        merged_weights = set()
+        for module in self.modules():
+            if isinstance(module, LoraInjectedLinear):
+                adapters = module.lora_parameters()
+                factors.update(id(p) for p in adapters)
+                if any(p.requires_grad for p in adapters):
+                    merged_weights.add(id(module.weight))
+
+        for name, param in self.named_parameters():
+            if id(param) not in factors:
+                yield name, param, param.requires_grad or id(param) in merged_weights
+
     @cached_property
     def trainable_params(self) -> List[str]:
-        """
-        Get the list of trainable parameters.
-        This method returns a list of parameter names that are marked as trainable (i.e., `requires_grad` is True).
-        Maybe customized modification of this function is needed for some later special models in order to get the correct trainable parameters used for weight synchronization.
-        """
+        """Return the effective trainable names after merging and splitting."""
         trainable_params = []
-        # Get all parameters.
-        named_parameters = {name: param for name, param in self.named_parameters()}
-        for k, v in named_parameters.items():
-            # Clear and get the correct format of the param names.
+        for key, _, trainable in self._named_sync_parameters():
+            if not trainable:
+                continue
             name = self.weight_mapper.policy_map_local_key_to_hf_key(
-                util.clear_weight_name(k)
+                util.clear_weight_name(key)
             )
-            is_trainable = v.requires_grad
-            decomposed_key_and_ranks: List[Tuple[str, int]] = (
-                self.weight_mapper.policy_decompose_param_1_to_n_for_sync(name)
-            )
-            if decomposed_key_and_ranks:
-                # The current parameter is decomposed into multiple parameters, so we need to record each of them if trainable.
-                # (This does not happen for most cases, i.e. `qkv_proj.weight` to be decomposed into `q.weight`, `k.weight`, and `v.weight`)
-                for decomposed_name, _ in decomposed_key_and_ranks:
-                    if is_trainable:
-                        trainable_params.append(decomposed_name)
+            parts = self.weight_mapper.policy_decompose_param_1_to_n_for_sync(name)
+            if parts:
+                trainable_params.extend(part_name for part_name, _ in parts)
             else:
-                if is_trainable:
-                    trainable_params.append(name)
-        # Handle the lora case.
-        for k, m in self.named_modules():
-            if isinstance(m, LoraInjectedLinear):
-                # Clear and get the correct format of the param names.
-                name = self.weight_mapper.policy_map_local_key_to_hf_key(
-                    util.clear_weight_name(k + ".weight")
-                )
-                decomposed_key_and_ranks: List[Tuple[str, int]] = (
-                    self.weight_mapper.policy_decompose_param_1_to_n_for_sync(name)
-                )
-                if decomposed_key_and_ranks:
-                    # The current parameter is decomposed into multiple parameters, so we need to record each of them if trainable.
-                    # (This does not happen for most cases, i.e. `qkv_proj.weight` to be decomposed into `q.weight`, `k.weight`, and `v.weight`)
-                    for decomposed_name, _ in decomposed_key_and_ranks:
-                        trainable_params.append(decomposed_name)
-                else:
-                    trainable_params.append(name)
+                trainable_params.append(name)
         return trainable_params
 
     def gen_local_view_transforms(self) -> Dict[str, Union[torch.Tensor, Callable]]:
@@ -143,7 +130,9 @@ class BaseModel(torch.nn.Module, ABC):
         Generate the local view or transform function for a P2R weight sync inst.
         """
         # 1. get all parameters, but not buffers
-        named_parameters = {name: param for name, param in self.named_parameters()}
+        named_parameters = {
+            name: param for name, param, _ in self._named_sync_parameters()
+        }
         keys = list(named_parameters.keys())
         keys = sorted(keys, key=lambda x: x[0])
         transforms = collections.OrderedDict()
@@ -165,7 +154,7 @@ class BaseModel(torch.nn.Module, ABC):
         transforms = self.gen_local_view_transforms()
 
         # 2. do 1->n decomposition on weights like qkv_proj.weight -> q.weight, k.weight, v.weight
-        for name, param in self.named_parameters():
+        for name, param, _ in self._named_sync_parameters():
             dims_rank_info, dims_map = extract_infomation_from_dtensor(param, name)
             global_shape = tuple(param.shape)
 
@@ -739,6 +728,10 @@ class ModelRegistry:
                             ) from e
         if model is None:
             raise ValueError(f"Model {model_name_or_path} not supported.")
+        if model_type == COSMOS_HF_MODEL_TYPES:
+            # Accelerate's meta registration can replace a tied Parameter with
+            # a new one. Restore the model's sharing contract outside the context.
+            model.restore_tied_embeddings()
         return model
 
     @classmethod

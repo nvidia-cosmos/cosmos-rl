@@ -22,6 +22,7 @@ from cosmos_rl.rollout.schema import RolloutResult
 from cosmos_rl.policy.config import Config as CosmosConfig
 from cosmos_rl.policy.model import WeightMapper
 from cosmos_rl.utils.parallelism import ParallelDims
+from cosmos_rl.utils.weight_sync import rollout_sync_state_dict
 import torch
 from cosmos_rl.dispatcher.data.packer.base import BaseDataPacker
 from cosmos_rl.dispatcher.data.data_fetcher import DataFetcherBase
@@ -224,7 +225,7 @@ class RolloutBase(ABC):
             return self._model_param_map
         model = self.get_underlying_model()
         param_map = {}
-        for name, param in model.state_dict().items():
+        for name, param in rollout_sync_state_dict(model).items():
             compatible_name = weight_mapper.rollout_map_local_key_to_hf_key(name)
             param_map[compatible_name] = param
 

@@ -386,18 +386,36 @@ class HFModel(BaseModel):
     def delay_cp_slice_inputs(self):
         return self.is_vlm
 
+    def restore_tied_embeddings(self) -> bool:
+        """Restore a declared HF input/output weight tie before optimization."""
+        if not getattr(self.text_config, "tie_word_embeddings", False):
+            return False
+        if getattr(self.hf_config, "torchscript", False):
+            return False  # Transformers deliberately clones weights for TorchScript.
+        output = self.model.get_output_embeddings()
+        inputs = self.model.get_input_embeddings()
+        if output is None or inputs is None:
+            return False
+        source = inputs.weight
+        target = output.weight
+        if source is not target:
+            if (
+                source.shape != target.shape
+                or source.requires_grad != target.requires_grad
+                or source.dtype != target.dtype
+                or getattr(source, "placements", None)
+                != getattr(target, "placements", None)
+            ):
+                raise ValueError(
+                    "Cannot tie embeddings with incompatible layouts or trainability"
+                )
+            output.weight = source
+        return True
+
     def post_to_empty_hook(self, cosmos_config: CosmosConfig):
         self.cosmos_config = cosmos_config
-        # Named buffers will be reset during the load_hf_weights process
-        if getattr(self.hf_config, "tie_word_embeddings", False):
-            logger.info(
-                "[HFModel] Tying input and output embeddings as specified in the config."
-            )
-            output_embeddings = self.model.get_output_embeddings()
-            input_embeddings = self.model.get_input_embeddings()
-            if output_embeddings is not None and input_embeddings is not None:
-                output_embeddings.weight = input_embeddings.weight
-        return
+        # Materializing meta tensors may replace each registration independently.
+        self.restore_tied_embeddings()
 
     @property
     def parallelize_fn(self):

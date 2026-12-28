@@ -295,7 +295,11 @@ def apply_fsdp(
             reshard_after_forward=reshard_after_forward,
             ignored_params=ignored_params,
         )
-
+    # Separate FSDP groups would replace the two registrations independently.
+    # Their common parent must own the shared parameter, including after TP.
+    if model.restore_tied_embeddings():
+        fully_shard(model.model, **fsdp_config, reshard_after_forward=True)
+        return
     if model.embed_tokens is not None:
         logger.info("Applying FSDP to the language model embed_tokens")
         fully_shard(model.embed_tokens, **fsdp_config, reshard_after_forward=True)

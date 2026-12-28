@@ -1212,6 +1212,16 @@ class ParallelizedShardMapper:
             self.pp_rank_map_policy[p_rank]
         ]
         policy_shard_dicts = self.policy_all_rank_shard_infos[p_rank]
+        # An unsent duplicate shard is valid, but a trainable weight missing
+        # from every rollout rank would silently leave the replicas stale.
+        missing = set(self.trainable_params).intersection(policy_shard_dicts)
+        for shard in self.rollout_all_rank_shard_infos:
+            missing.difference_update(shard)
+        if missing:
+            raise ValueError(
+                f"Trainable policy parameters have no rollout receive target: {sorted(missing)}. "
+                "Check weight tying and the policy/rollout weight mapping."
+            )
         policy_to_rollout_insts = []
         name_in_group = set()
         for dest_name in sorted_params:
