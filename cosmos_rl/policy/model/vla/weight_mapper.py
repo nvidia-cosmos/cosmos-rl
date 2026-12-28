@@ -19,6 +19,7 @@ from transformers import AutoConfig
 
 from cosmos_rl.policy.model.base import WeightMapper
 from cosmos_rl.utils.logging import logger
+from cosmos_rl.utils.weight_sync import rollout_sync_state_dict
 from cosmos_rl.utils.parallelism_registry import (
     ParallelismStrategyRole,
     register_parallelism_strategy,
@@ -60,7 +61,7 @@ class VLAWeightMapper(WeightMapper):
         weight_inplace_view_map = {}
         recv_key_n_rank_list = []
 
-        for param_name, param_tensor in model.state_dict().items():
+        for param_name, param_tensor in rollout_sync_state_dict(model).items():
             if (
                 isinstance(param_tensor, torch.distributed.tensor.DTensor)
                 and param_tensor.to_local().numel() == 0

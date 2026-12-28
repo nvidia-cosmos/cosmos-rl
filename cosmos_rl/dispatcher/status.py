@@ -55,6 +55,22 @@ from cosmos_rl.utils.util import aggregate_report_data
 # while covering a much larger window than any request can remain in flight.
 _REPORT_DEDUP_WINDOW = 4096
 
+# Reward components may be dynamic. The producer caps component names at 64
+# characters, leaving room for the prefix and suffix within this wire limit.
+_MAX_ADMISSION_KEY_LENGTH = 128
+_MAX_ADMISSION_KEYS_PER_STEP = 256
+_ADMISSION_SUMMARY_KEYS = frozenset(
+    f"rollout/completion_admission_{suffix}_count"
+    for suffix in (
+        "group",
+        "original",
+        "eligible",
+        "excluded",
+        "insufficient_group",
+        "training_discarded",
+    )
+)
+
 #: Settlement sources owned by the controller itself.  Their drops are stale or
 #: filtered samples whose prompt slot must stay spent, so they never reopen
 #: prompt capacity and never warrant the "no weight version" warning.
@@ -2063,9 +2079,27 @@ class PolicyStatusManager:
 
         records = self.completion_admission_records.setdefault(training_step, {})
 
+        dropped = 0
         for key in metrics or {}:
-            if not key.startswith("rollout/completion_admission_"):
+            if not isinstance(key, str) or not key.startswith(
+                "rollout/completion_admission_"
+            ):
                 continue
+            if len(key) > _MAX_ADMISSION_KEY_LENGTH:
+                dropped += 1
+                continue
+            if len(records) >= _MAX_ADMISSION_KEYS_PER_STEP and key not in records:
+                dropped += 1
+                if key not in _ADMISSION_SUMMARY_KEYS:
+                    continue
+                # Preserve fixed counters even when dynamic reward fields arrive first.
+                victim = next(
+                    (k for k in reversed(records) if k not in _ADMISSION_SUMMARY_KEYS),
+                    None,
+                )
+                if victim is None:
+                    continue
+                del records[victim]
             if key.startswith(
                 "rollout/completion_admission_excluded_reward_"
             ) and key.endswith("_sum"):
@@ -2087,6 +2121,12 @@ class PolicyStatusManager:
             else:
                 increment = self._parse_non_negative_count(metrics, key)
             records[key] = records.get(key, 0) + increment
+        if dropped:
+            logger.warning(
+                "Skipped %d admission metrics over the limits for step %d",
+                dropped,
+                training_step,
+            )
         return True
 
     def _take_completion_admission_statistics(

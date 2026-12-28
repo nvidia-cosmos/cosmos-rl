@@ -87,6 +87,7 @@ def parallelize(
     elif parallel_dims.dp_replicate_enabled:
         if world_mesh.ndim > 1:
             raise RuntimeError("DDP has not supported > 1D parallelism")
+        model.restore_tied_embeddings()
         apply_ddp(
             model,
             world_mesh,
@@ -113,6 +114,9 @@ def apply_tp(
         device_mesh=tp_mesh,
         parallelize_plan=tp_plans,
     )
+
+    # TP may replace the embedding and output registrations independently.
+    model.restore_tied_embeddings()
 
     if enable_async_tp:
         from torch.distributed._symmetric_memory import enable_symm_mem_for_group
@@ -295,7 +299,22 @@ def apply_fsdp(
             reshard_after_forward=reshard_after_forward,
             ignored_params=ignored_params,
         )
-
+    # Separate FSDP groups would replace the two registrations independently.
+    # Their common parent must own the shared parameter, including after TP.
+    if model.restore_tied_embeddings():
+        # Keep the LM as its own unit when it owns both registrations.
+        # A head outside the LM requires the outer model to own the tie.
+        if model.language_model is not model.model:
+            embed_modules = {
+                model.model.get_input_embeddings(),
+                model.model.get_output_embeddings(),
+            }
+            if embed_modules.issubset(model.language_model.modules()):
+                fully_shard(
+                    model.language_model, **fsdp_config, reshard_after_forward=True
+                )
+        fully_shard(model.model, **fsdp_config, reshard_after_forward=True)
+        return
     if model.embed_tokens is not None:
         logger.info("Applying FSDP to the language model embed_tokens")
         fully_shard(model.embed_tokens, **fsdp_config, reshard_after_forward=True)

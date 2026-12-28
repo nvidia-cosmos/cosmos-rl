@@ -436,7 +436,11 @@ class APIClient(object):
         One monotonic budget covers HTTP retries. The published wall-clock
         deadline also lets the controller reject expired late arrivals.
         """
-        deadline = time.monotonic() + max(0, declaration["expires_at"] - time.time())
+        budget = min(
+            constant.COSMOS_P2R_READY_TIMEOUT_S,
+            max(0, declaration["expires_at"] - time.time()),
+        )
+        deadline = time.monotonic() + budget
         urls = self.get_alternative_urls(COSMOS_API_P2R_READY_SUFFIX)
         error = None
         while True:

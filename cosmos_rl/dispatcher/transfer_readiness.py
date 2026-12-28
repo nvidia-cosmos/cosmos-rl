@@ -2,11 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded, command-scoped P2R readiness. No native calls or blocking waits."""
 
+import heapq
 import math
 import threading
 import time
 
 from pydantic import BaseModel, Field
+
+from cosmos_rl.utils.constant import COSMOS_P2R_READY_TIMEOUT_S
+
+
+# Tolerate a small backwards clock adjustment between issue and arrival.
+_CLOCK_SKEW_ALLOWANCE_S = 2.0
 
 
 class TransferReadyRequest(BaseModel):
@@ -19,7 +26,7 @@ class TransferReadyRequest(BaseModel):
     rank: int = Field(ge=0)
     expires_at: float
     needs_build: bool
-    uid: list[int] | None = None
+    uid: list[int] | None = Field(default=None, max_length=128)
     error: str | None = Field(default=None, max_length=2048)
 
 
@@ -33,15 +40,13 @@ class TransferReadiness:
 
     def __init__(self, capacity=4096, clock=time.time):
         self._operations = {}
+        self._deadlines: list[tuple[float, str]] = []
         self._lock = threading.Lock()
         self._capacity = capacity
         self._clock = clock
 
     def arrive(self, request: TransferReadyRequest):
-        now = self._clock()
         deadline = request.expires_at
-        if not math.isfinite(deadline) or deadline <= now:
-            return {"state": "failed", "error": "P2R readiness deadline expired"}
         size = {"source": request.src_size, "receiver": request.dst_size}.get(
             request.side, 0
         )
@@ -59,9 +64,20 @@ class TransferReadiness:
         )
         arrival = request.needs_build, tuple(request.uid or ())
         with self._lock:
-            for key in list(self._operations):
-                if self._operations[key]["deadline"] <= now:
-                    del self._operations[key]
+            now = self._clock()
+            # The controller also sets the deadline on the published command.
+            # Reject a longer lease instead of changing the participants' signature.
+            if not math.isfinite(deadline) or deadline <= now:
+                return {"state": "failed", "error": "P2R readiness deadline expired"}
+            if deadline > now + COSMOS_P2R_READY_TIMEOUT_S + _CLOCK_SKEW_ALLOWANCE_S:
+                return {
+                    "state": "failed",
+                    "error": "P2R readiness deadline exceeds the configured timeout",
+                }
+            # One heap entry per agreement. Repeated polling never renews it.
+            while self._deadlines and self._deadlines[0][0] <= now:
+                _, key = heapq.heappop(self._deadlines)
+                del self._operations[key]
             op = self._operations.get(request.operation_id)
             if op is None:
                 if len(self._operations) >= self._capacity:
@@ -71,11 +87,11 @@ class TransferReadiness:
                     }
                 op = {
                     "signature": signature,
-                    "deadline": deadline,
                     "arrivals": {},
                     "error": None,
                 }
                 self._operations[request.operation_id] = op
+                heapq.heappush(self._deadlines, (deadline, request.operation_id))
             if signature != op["signature"]:
                 op["error"] = "P2R command metadata mismatch"
             previous = op["arrivals"].get(identity)

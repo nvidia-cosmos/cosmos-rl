@@ -231,15 +231,30 @@ def inject_lora_adapters(
     lm_head_module_name = "lm_head"
     from cosmos_rl.policy.model.hf_models import HFModel
 
+    # HFModel exposes names relative to the wrapped model.
+    root = model.model if isinstance(model, HFModel) else model
     if isinstance(model, HFModel):
-        # Must enable input require grads for the HFModel to work with LoRA.
-        # Otherwise, the model will raise a RuntimeError:
-        # `element 0 of tensors does not require grad and does not have a grad_fn`.
-        model.model.enable_input_require_grads()
         output_layer = model.model.get_output_embeddings()
         lm_head_module_name = [
             name for name, module in model.named_modules() if module is output_layer
         ][0]
+        if (
+            model.uses_tied_embeddings
+            and not match_all_linear
+            and isinstance(output_layer, nn.Linear)
+            and _name_matches(lm_head_module_name, config.target_modules)
+            and not _in_modules_to_save(
+                lm_head_module_name, lm_head_module_name.split(".")[-1]
+            )
+        ):
+            raise ValueError(
+                f"LoRA cannot target tied output layer {lm_head_module_name}: "
+                "merging its adapter would also change the input embeddings."
+            )
+        # Must enable input require grads for the HFModel to work with LoRA.
+        # Otherwise, the model will raise a RuntimeError:
+        # `element 0 of tensors does not require grad and does not have a grad_fn`.
+        model.model.enable_input_require_grads()
 
     replaced_names = []
     alpha_pattern = config.alpha_pattern or {}
@@ -254,7 +269,7 @@ def inject_lora_adapters(
         return None
 
     for module_name, module in list(model.named_modules()):
-        parent: Optional[nn.Module] = _get_parent_by_qualified_name(model, module_name)
+        parent: Optional[nn.Module] = _get_parent_by_qualified_name(root, module_name)
         if parent is None:
             continue
 
@@ -274,7 +289,7 @@ def inject_lora_adapters(
             if match_all_linear or _name_matches(module_name, config.target_modules):
                 # exclude output layer if wildcard match is enabled
                 if match_all_linear and (
-                    child_name == lm_head_module_name
+                    module_name == lm_head_module_name
                     or _name_matches(module_name, ["lm_head"])
                 ):
                     logger.info(

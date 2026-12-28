@@ -386,18 +386,66 @@ class HFModel(BaseModel):
     def delay_cp_slice_inputs(self):
         return self.is_vlm
 
+    @property
+    def uses_tied_embeddings(self) -> bool:
+        # TorchScript deliberately clones the output weight.
+        if getattr(self.hf_config, "torchscript", False):
+            return False
+        # Composite models can override the text model's default at the top level.
+        declared = getattr(self.hf_config, "tie_word_embeddings", None)
+        if declared is None:
+            declared = getattr(self.text_config, "tie_word_embeddings", False)
+        return bool(declared)
+
+    def apply_freeze_pattern(self, freeze_pattern: List[str]) -> dict:
+        if self.uses_tied_embeddings and freeze_pattern:
+            # Inspect module paths because named_parameters() hides tied aliases.
+            inputs = self.model.get_input_embeddings()
+            output = self.model.get_output_embeddings()
+            if inputs is not None and output is not None:
+                names = [
+                    f"{name}.weight"
+                    for name, module in self.named_modules()
+                    if module is inputs or module is output
+                ]
+                matches = [
+                    any(p and re.search(p, name) for p in freeze_pattern)
+                    for name in names
+                ]
+                if any(matches) and not all(matches):
+                    raise ValueError(
+                        f"freeze_pattern must match both tied embedding weights or neither: {names}"
+                    )
+        return super().apply_freeze_pattern(freeze_pattern)
+
+    def restore_tied_embeddings(self) -> bool:
+        """Restore a declared HF input/output weight tie before optimization."""
+        if not self.uses_tied_embeddings:
+            return False
+        output = self.model.get_output_embeddings()
+        inputs = self.model.get_input_embeddings()
+        if output is None or inputs is None:
+            return False
+        source = inputs.weight
+        target = output.weight
+        if source is not target:
+            if (
+                source.shape != target.shape
+                or source.requires_grad != target.requires_grad
+                or source.dtype != target.dtype
+                or getattr(source, "placements", None)
+                != getattr(target, "placements", None)
+            ):
+                raise ValueError(
+                    "Cannot tie embeddings with incompatible layouts or trainability"
+                )
+            output.weight = source
+        return True
+
     def post_to_empty_hook(self, cosmos_config: CosmosConfig):
         self.cosmos_config = cosmos_config
-        # Named buffers will be reset during the load_hf_weights process
-        if getattr(self.hf_config, "tie_word_embeddings", False):
-            logger.info(
-                "[HFModel] Tying input and output embeddings as specified in the config."
-            )
-            output_embeddings = self.model.get_output_embeddings()
-            input_embeddings = self.model.get_input_embeddings()
-            if output_embeddings is not None and input_embeddings is not None:
-                output_embeddings.weight = input_embeddings.weight
-        return
+        # Materializing meta tensors may replace each registration independently.
+        self.restore_tied_embeddings()
 
     @property
     def parallelize_fn(self):
@@ -829,6 +877,15 @@ class HFModel(BaseModel):
                 )
                 need_dequantization = True
             hf_config.quantization_config["dequantize"] = need_dequantization
+
+        # Some composite models initialize the head from the nested text config.
+        # Match the checkpoint's top-level declaration before constructing either weight.
+        if is_vlm and getattr(hf_config, "tie_word_embeddings", None) is not None:
+            text = getattr(hf_config, "text_config", None) or getattr(
+                hf_config, "llm_config", None
+            )
+            if text is not None and hasattr(text, "tie_word_embeddings"):
+                text.tie_word_embeddings = hf_config.tie_word_embeddings
 
         pre_hf_models_patch(hf_config)
 
