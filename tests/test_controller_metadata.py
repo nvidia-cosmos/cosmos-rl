@@ -44,7 +44,7 @@ def test_controller_metadata_omits_secrets_without_changing_worker_config(monkey
     assert value["custom"] == {
         "payload_transfer": "nccl",
         "auth": {"balance_dp_token": False},
-        "urls": [None, "https://example.org/second"],
+        "urls": ["https://example.org/second"],
         "nested": [{"max_tokens": 10}],
         "label": "training",
     }
@@ -70,3 +70,25 @@ def test_metadata_before_setup_and_url_credentials(monkeypatch):
     assert asyncio.run(panel.meta()) == {
         "config": {"custom": {"public_url": "https://example.org/"}}
     }
+
+
+def test_metadata_handles_acronyms_fragments_and_string_lists(monkeypatch):
+    from pydantic import TypeAdapter
+
+    custom = {
+        "HFToken": "dummy",
+        "APIToken": "dummy",
+        "text": "example https://[incomplete",
+        "urls": [
+            "https://example.org/ok",
+            "https://example.org/?X-Amz-Security-Token=dummy",
+            "https://example.org/?X-Amz-Credential=dummy",
+            "https://example.org/#access_token=dummy",
+            "https://example.org/#/callback?access_token=dummy",
+        ],
+    }
+    monkeypatch.setattr(panel, "controller", SimpleNamespace(config={"custom": custom}))
+    filtered = asyncio.run(panel.meta())["config"]["custom"]
+    assert filtered == {"text": custom["text"], "urls": ["https://example.org/ok"]}
+    assert TypeAdapter(list[str]).validate_python(filtered["urls"]) == filtered["urls"]
+    assert len(custom["urls"]) == 5

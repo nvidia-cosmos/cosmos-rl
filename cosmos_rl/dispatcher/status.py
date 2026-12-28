@@ -59,6 +59,17 @@ _REPORT_DEDUP_WINDOW = 4096
 # characters, leaving room for the prefix and suffix within this wire limit.
 _MAX_ADMISSION_KEY_LENGTH = 128
 _MAX_ADMISSION_KEYS_PER_STEP = 256
+_ADMISSION_SUMMARY_KEYS = frozenset(
+    f"rollout/completion_admission_{suffix}_count"
+    for suffix in (
+        "group",
+        "original",
+        "eligible",
+        "excluded",
+        "insufficient_group",
+        "training_discarded",
+    )
+)
 
 #: Settlement sources owned by the controller itself.  Their drops are stale or
 #: filtered samples whose prompt slot must stay spent, so they never reopen
@@ -2074,11 +2085,21 @@ class PolicyStatusManager:
                 "rollout/completion_admission_"
             ):
                 continue
-            if len(key) > _MAX_ADMISSION_KEY_LENGTH or (
-                len(records) >= _MAX_ADMISSION_KEYS_PER_STEP and key not in records
-            ):
+            if len(key) > _MAX_ADMISSION_KEY_LENGTH:
                 dropped += 1
                 continue
+            if len(records) >= _MAX_ADMISSION_KEYS_PER_STEP and key not in records:
+                dropped += 1
+                if key not in _ADMISSION_SUMMARY_KEYS:
+                    continue
+                # Preserve fixed counters even when dynamic reward fields arrive first.
+                victim = next(
+                    (k for k in reversed(records) if k not in _ADMISSION_SUMMARY_KEYS),
+                    None,
+                )
+                if victim is None:
+                    continue
+                del records[victim]
             if key.startswith(
                 "rollout/completion_admission_excluded_reward_"
             ) and key.endswith("_sum"):

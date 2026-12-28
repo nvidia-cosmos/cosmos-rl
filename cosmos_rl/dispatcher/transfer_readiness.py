@@ -12,6 +12,10 @@ from pydantic import BaseModel, Field
 from cosmos_rl.utils.constant import COSMOS_P2R_READY_TIMEOUT_S
 
 
+# Tolerate a small backwards clock adjustment between issue and arrival.
+_CLOCK_SKEW_ALLOWANCE_S = 2.0
+
+
 class TransferReadyRequest(BaseModel):
     operation_id: str = Field(min_length=1, max_length=128)
     src: str = Field(min_length=1, max_length=256)
@@ -65,7 +69,7 @@ class TransferReadiness:
             # Reject a longer lease instead of changing the participants' signature.
             if not math.isfinite(deadline) or deadline <= now:
                 return {"state": "failed", "error": "P2R readiness deadline expired"}
-            if deadline > now + COSMOS_P2R_READY_TIMEOUT_S:
+            if deadline > now + COSMOS_P2R_READY_TIMEOUT_S + _CLOCK_SKEW_ALLOWANCE_S:
                 return {
                     "state": "failed",
                     "error": "P2R readiness deadline exceeds the configured timeout",

@@ -248,7 +248,7 @@ def test_readiness_rejects_excessive_ttl_without_reserving_capacity(monkeypatch)
 
     monkeypatch.setattr(transfer_readiness, "COSMOS_P2R_READY_TIMEOUT_S", 10)
     registry = TransferReadiness(clock=lambda: 90, capacity=1)
-    assert registry.arrive(declaration(expires_at=101))["state"] == "failed"
+    assert registry.arrive(declaration(expires_at=115))["state"] == "failed"
     assert registry.arrive(declaration(operation_id="valid"))["state"] == "waiting"
     with pytest.raises(ValueError):
         declaration(uid=[0] * 129)
@@ -295,3 +295,16 @@ def test_poller_caps_its_budget_even_when_an_endpoint_keeps_waiting(monkeypatch)
     with pytest.raises(TimeoutError, match="readiness expired"):
         client.wait_p2r_ready(declaration(expires_at=100).model_dump())
     assert now[0] == pytest.approx(0.25)
+
+
+def test_readiness_accepts_small_clock_skew_without_extending_original_deadline(
+    monkeypatch,
+):
+    from cosmos_rl.dispatcher import transfer_readiness
+
+    monkeypatch.setattr(transfer_readiness, "COSMOS_P2R_READY_TIMEOUT_S", 10)
+    now = [89.5]
+    registry = TransferReadiness(clock=lambda: now[0])
+    assert registry.arrive(declaration())["state"] == "waiting"
+    now[0] = 100
+    assert registry.arrive(declaration())["state"] == "failed"

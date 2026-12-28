@@ -529,6 +529,8 @@ _CREDENTIAL_SUFFIXES = (
     "_password",
     "_passwd",
     "_credentials",
+    "_credential",
+    "_security_token",
     "_secret",
     "_secret_key",
     "_private_key",
@@ -549,21 +551,26 @@ _CREDENTIAL_SUFFIXES = (
 
 
 def _credential_key(key: str) -> bool:
-    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).replace("-", "_").casefold()
+    name = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", key)
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).replace("-", "_").casefold()
     return name in {"token", "apikey", "accesstoken", "secretkey", "sig"} or (
         "_" + name
     ).endswith(_CREDENTIAL_SUFFIXES)
 
 
 def _credential_url(value) -> bool:
-    if not isinstance(value, str) or "://" not in value:
+    if not isinstance(value, str) or not re.match(
+        r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value.strip()
+    ):
         return False
     try:
         url = urlsplit(value)
     except ValueError:
         return True
     return url.username is not None or any(
-        _credential_key(key) for key, _ in parse_qsl(url.query, keep_blank_values=True)
+        _credential_key(key)
+        for part in (url.query, url.fragment, url.fragment.partition("?")[2])
+        for key, _ in parse_qsl(part, keep_blank_values=True)
     )
 
 
@@ -576,9 +583,7 @@ def _worker_metadata(value):
             if not _credential_key(str(key)) and not _credential_url(item)
         }
     if isinstance(value, list):
-        return [
-            None if _credential_url(item) else _worker_metadata(item) for item in value
-        ]
+        return [_worker_metadata(item) for item in value if not _credential_url(item)]
     return value
 
 

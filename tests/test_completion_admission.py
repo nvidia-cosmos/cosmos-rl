@@ -829,3 +829,26 @@ def test_admission_metrics_bound_new_keys_but_preserve_existing_counters(monkeyp
     assert report(2, "c", {excess: 4})
     assert manager._take_completion_admission_statistics(1) == {total: 3, dynamic: 0.25}
     assert manager._take_completion_admission_statistics(2) == {excess: 4}
+
+
+def test_dynamic_admission_metrics_cannot_crowd_out_summary_counters():
+    from cosmos_rl.dispatcher import status
+
+    manager = object.__new__(PolicyStatusManager)
+    manager.completion_admission_records = {}
+    manager._applied_completion_admission_report_ids = {}
+    prefix = "rollout/completion_admission_"
+    metrics = {f"{prefix}excluded_reward_{i}_sum": 1 for i in range(300)}
+    manager.update_completion_admission_statistics(
+        metrics, source_replica="worker", report_id="first", training_step=3
+    )
+    manager.update_completion_admission_statistics(
+        {prefix + "group_count": 7, prefix + "eligible_count": 4},
+        source_replica="worker",
+        report_id="second",
+        training_step=3,
+    )
+    stored = manager._take_completion_admission_statistics(3)
+    assert stored[prefix + "group_count"] == 7
+    assert stored[prefix + "eligible_count"] == 4
+    assert len(stored) <= status._MAX_ADMISSION_KEYS_PER_STEP
