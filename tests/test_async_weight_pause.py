@@ -297,7 +297,7 @@ def test_native_p2r_harness_binds_production_live_weight_context(monkeypatch):
     worker.inference_stream = object()
     worker.config = SimpleNamespace(rollout=SimpleNamespace(async_r2r_sync="disabled"))
     worker._execute_p2r_recv = Mock()
-    command = SimpleNamespace(dst_replica_name=worker.replica_name)
+    command = SimpleNamespace(dst_replica_name=worker.replica_name, weight_step=None)
     control.DisaggregatedRolloutControlWorker.policy_to_rollout_unicast(worker, command)
     worker._execute_p2r_recv.assert_called_once_with(command, worker.inference_stream)
     assert (
@@ -331,6 +331,7 @@ def test_actual_weight_handlers_enter_barrier_after_initialization(route):
     command = SimpleNamespace(
         src_replica_name="other" if route == "r2r_destination" else worker.replica_name,
         dst_replica_name=worker.replica_name,
+        weight_step=None,
     )
     if route == "p2r":
         worker.policy_to_rollout_unicast(command)

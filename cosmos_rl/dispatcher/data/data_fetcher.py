@@ -33,7 +33,6 @@ from cosmos_rl.dispatcher.data import (
     CosmosValidationDataset,
 )
 from cosmos_rl.dispatcher.data import IdxAndRLPayload
-from cosmos_rl.dispatcher.command import PolicyToRolloutUnicastCommand
 from cosmos_rl.utils.checkpoint import CheckpointMananger
 from cosmos_rl.dispatcher.data.resume import (
     ControllerResumeAdapter,
@@ -120,6 +119,12 @@ class ControllerDataFetcher(DataFetcherBase):
             dataset,
             val_dataset,
             is_rl,
+        )
+
+        # Whether the first P2R compares the rollout's own startup weights with
+        # the policy's. A resume clears it below: the restored weights differ.
+        self.weight_sync_check_pending = getattr(
+            config.train, "initial_weight_sync_check", True
         )
 
         self.ckpt_extra_info = {}
@@ -276,7 +281,7 @@ class ControllerDataFetcher(DataFetcherBase):
                     self.ckpt_extra_info = metadata.to_checkpoint_extra_info()
                     self.epoch = metadata.epoch
                     remain_samples_num = metadata.remaining_completions
-                    PolicyToRolloutUnicastCommand._do_weight_sync_check_flag = False
+                    self.weight_sync_check_pending = False
             elif self.config.train.resume:
                 try:
                     self.ckpt_manager = CheckpointMananger(self.config)
@@ -290,7 +295,7 @@ class ControllerDataFetcher(DataFetcherBase):
                     )
                     # Only a successful resume replaces the initial reference
                     # weights. An automatic discovery miss is a fresh run.
-                    PolicyToRolloutUnicastCommand._do_weight_sync_check_flag = False
+                    self.weight_sync_check_pending = False
                     remain_samples_num = self.ckpt_extra_info.get(
                         "remain_samples_num", remain_samples_num
                     )

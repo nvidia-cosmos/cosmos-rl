@@ -94,6 +94,7 @@ def test_final_sync_broadcast_defers_validation_and_shutdown_until_generation_re
 ):
     worker = object.__new__(DisaggregatedRolloutControlWorker)
     worker.replica_name = "rollout-0"
+    worker.rollout = SimpleNamespace(on_weights_applied=Mock())
     worker.api_client = SimpleNamespace(training_fetch_failed=False)
     worker.state = State()
     if already_seeded:

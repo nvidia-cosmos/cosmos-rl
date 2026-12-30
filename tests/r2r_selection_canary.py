@@ -21,6 +21,7 @@ from weight_adoption_canary import initialize_transport
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--packed", action="store_true")
+    parser.add_argument("--grouped", action="store_true")
     args = parser.parse_args()
     rank, device, comm = initialize_transport()
     instance, parameters = worker(synced=rank == 0, frozen_received=rank == 0)
@@ -30,6 +31,7 @@ def main():
     instance.device = device
     instance.inference_stream = torch.cuda.Stream()
     instance.config.rollout.r2r_sync_pack_tensors = args.packed
+    instance.config.rollout.r2r_sync_group_tensors = args.grouped
     instance.config.rollout.r2r_sync_bucket_size_bytes = 1024
     model = torch.nn.Module()
     model.register_parameter(

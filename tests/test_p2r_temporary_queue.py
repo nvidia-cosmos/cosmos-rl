@@ -75,6 +75,8 @@ def make_worker(monkeypatch, *, off_device=False, fail_copy=False):
     worker.device = torch.device("cuda:0")
     worker.config = SimpleNamespace(train=SimpleNamespace(transfer_dtype="float16"))
     worker.quantization_type = None
+    worker.current_weight_version = 0
+    worker.rollout = SimpleNamespace(on_weights_applied=Mock())
     worker.temp_recv_tensor_queue = Queue()
     worker.get_underlying_model = lambda: None
     worker.parallel_dims = None

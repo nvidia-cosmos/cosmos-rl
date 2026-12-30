@@ -18,6 +18,9 @@ def test_rollout_registration_carries_resume_step():
         def __iter__(self):
             return iter([policy])
 
+        def take_weight_sync_check(self):
+            return False
+
     replica = SimpleNamespace(name="rollout", weights_loaded_in_view_of_command=False)
     manager = SimpleNamespace(
         rollout_atoms_in_replica=8,
@@ -78,6 +81,7 @@ def test_resume_broadcast_honors_initial_validation_gate():
         worker = SimpleNamespace(
             replica_name="rollout",
             current_weight_version=8,
+            rollout=Mock(),
             config=SimpleNamespace(
                 validation=SimpleNamespace(
                     enable=True, val_before_train=before_train, freq=2

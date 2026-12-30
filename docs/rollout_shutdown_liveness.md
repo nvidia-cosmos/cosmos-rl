@@ -27,3 +27,18 @@ and HTTP client to verify liveness through controlled cleanup and independent
 grace expiration. `tests/test_vla_shutdown.py` covers ordering, idempotence and
 exception paths; `tests/test_simulator_shutdown.py` covers real owned-child
 kill/reap behavior. These are lifetime tests, not simulator numerical changes.
+
+## Failed work: log first, optional exit deadline
+
+When `work()` fails, the rollout worker logs the failure before it runs
+teardown, then re-raises it after teardown. A teardown step that blocks
+therefore cannot hide the root cause.
+
+Teardown itself does not terminate the process. A deployment that has no use
+for a failed replica can set `rollout.failure_exit_timeout_s` (seconds, default
+unset). The worker then arms a daemon timer before teardown. If the process is
+still alive when the timer expires, the timer logs an error and calls
+`os._exit(1)`. The timer is never cancelled, so it also bounds distributed
+teardown after `handle_shutdown`. It has no effect on a clean shutdown.
+
+`tests/test_rollout_failure_exit.py` covers the log order and the exit deadline.

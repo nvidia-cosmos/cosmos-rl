@@ -20,7 +20,6 @@ import random
 import shutil
 import numpy as np
 from typing import Optional, Dict
-from safetensors.torch import save_file
 from huggingface_hub import (
     create_repo,
     upload_folder,
@@ -43,6 +42,7 @@ from cosmos_rl.utils.model_export import (
     finish_model_export,
     staged_export_path,
     publish_export_directory,
+    save_safetensors_file as save_file,
 )
 from cosmos_rl.utils.parallelism import ParallelDims
 from cosmos_rl.dispatcher.data.packer.base import BaseDataPacker

@@ -153,6 +153,7 @@ torchrun --standalone --nproc-per-node=2 tests/weight_adoption_canary.py
 torchrun --standalone --nproc-per-node=2 tests/weight_adoption_canary.py --packed
 torchrun --standalone --nproc-per-node=2 tests/r2r_selection_canary.py
 torchrun --standalone --nproc-per-node=2 tests/r2r_selection_canary.py --packed
+torchrun --standalone --nproc-per-node=2 tests/r2r_selection_canary.py --grouped
 RANK=0 LOCAL_RANK=0 WORLD_SIZE=1 MASTER_ADDR=127.0.0.1 MASTER_PORT=29763 \
   python tests/async_rollout_phase_canary.py --config tests/configs/test_simple_grpo.toml --live-weight-fence
 ```

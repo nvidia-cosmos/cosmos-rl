@@ -59,7 +59,9 @@ def make_worker(device, *, tied=True):
         model.register_buffer("offset", model.embedding.detach()[4:12, ::2])
         model.register_buffer("transpose", model.embedding.detach().T)
     worker = object.__new__(DisaggregatedRolloutControlWorker)
-    worker.rollout = SimpleNamespace(get_underlying_model=lambda: model)
+    worker.rollout = SimpleNamespace(
+        get_underlying_model=lambda: model, on_weights_applied=Mock()
+    )
     worker.device = device
     worker.inference_stream = torch.cuda.Stream()
     worker.parallel_dims = SimpleNamespace(world_size=1)
